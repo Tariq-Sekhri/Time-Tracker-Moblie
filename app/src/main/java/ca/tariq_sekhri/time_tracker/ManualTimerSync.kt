@@ -34,6 +34,8 @@ object ManualTimerSync {
     private val gson = Gson()
     private val json = "application/json".toMediaType()
     private val client = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS)
         .pingInterval(30, TimeUnit.SECONDS)
         .build()
@@ -45,7 +47,8 @@ object ManualTimerSync {
     val projects: List<Project> get() = appContext?.let { ManualTimerStore.categories(it).map { category -> Project(category.name, category.color) } } ?: emptyList()
     var status = Status.NOT_READY; private set
 
-    private var socket: WebSocket? = null
+    @Volatile private var socket: WebSocket? = null
+    private var socketConnection: Pair<String, String>? = null
     private var wanted = false
     private var appContext: Context? = null
     private val reconnect = Runnable { if (wanted) openSocket() }
@@ -59,6 +62,13 @@ object ManualTimerSync {
         appContext = context.applicationContext
         wanted = true
         main.removeCallbacks(reconnect)
+        val current = connection()
+        if (socketConnection != current) {
+            socket?.close(1000, null)
+            socket = null
+            socketConnection = null
+            remoteTimer = null
+        }
         if (socket == null) openSocket()
     }
 
@@ -67,15 +77,12 @@ object ManualTimerSync {
         main.removeCallbacks(reconnect)
         socket?.close(1000, null)
         socket = null
+        socketConnection = null
+        remoteTimer = null
     }
 
-    private fun connection(): Pair<String, String>? {
-        val sync = SyncManager(appContext ?: return null)
-        if (!sync.isActive()) return null
-        val base = sync.serverBaseUrl() ?: return null
-        val token = sync.deviceToken() ?: return null
-        return base to token
-    }
+    private fun connection(): Pair<String, String>? =
+        appContext?.let { SyncManager(it).activeConnection() }
 
     private fun setStatus(next: Status) = update { status = next }
 
@@ -83,6 +90,7 @@ object ManualTimerSync {
         val (base, token) = connection() ?: return setStatus(Status.NOT_READY)
         setStatus(Status.CONNECTING)
         val request = Request.Builder().url("$base/v1/ws").header("Authorization", "Bearer $token").build()
+        socketConnection = base to token
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 setStatus(Status.CONNECTED)
@@ -91,9 +99,11 @@ object ManualTimerSync {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (socket !== webSocket) return
                 val event = runCatching { gson.fromJson(text, Event::class.java) }.getOrNull() ?: return
                 when (event.type) {
                     "timer" -> update {
+                        if (socket !== webSocket) return@update
                         val recorded = appContext?.let { ManualTimerStore.entries(it).any { entry -> entry.session_id == event.timer?.session_id } } == true
                         remoteTimer = if (recorded) null else event.timer
                     }

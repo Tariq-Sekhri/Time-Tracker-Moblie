@@ -9,7 +9,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
 
     companion object {
         private const val DATABASE_NAME = "time_tracker.db"
-        private const val DATABASE_VERSION = 12
+        private const val DATABASE_VERSION = 13
 
         const val TABLE_LOGS = "logs"
         const val TABLE_SKIPPED_APPS = "skipped_apps"
@@ -124,6 +124,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             CREATE TABLE IF NOT EXISTS $TABLE_REMOTE_DEVICES (
                 uuid TEXT PRIMARY KEY NOT NULL,
                 name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'logger',
                 is_tracking INTEGER NOT NULL DEFAULT 0,
                 last_sync_id INTEGER NOT NULL DEFAULT 0,
                 in_cal INTEGER NOT NULL DEFAULT 1,
@@ -202,6 +203,8 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         }
         if (oldVersion < 12) {
             createRemoteTables(db)
+        } else if (oldVersion < 13) {
+            db?.execSQL("ALTER TABLE $TABLE_REMOTE_DEVICES ADD COLUMN role TEXT NOT NULL DEFAULT 'logger'")
         }
     }
 
@@ -537,19 +540,19 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         )
     }
 
-    fun upsertRemoteDevicesFromServer(serverDevices: List<Pair<String, String>>, localUuid: String?) {
-        val remote = serverDevices.filter { it.first != localUuid }
+    fun upsertRemoteDevicesFromServer(serverDevices: List<SyncManager.ServerDevice>, localUuid: String?) {
+        val remote = serverDevices.filter { it.uuid != localUuid }
         val db = writableDatabase
         db.beginTransaction()
         try {
-            for ((uuid, name) in remote) {
+            for ((uuid, name, _, _, _, role) in remote) {
                 db.execSQL(
                     "INSERT OR IGNORE INTO $TABLE_REMOTE_DEVICES (uuid, name, is_tracking, last_sync_id, in_cal, in_stats) VALUES (?, ?, 0, 0, 1, 1)",
                     arrayOf<Any>(uuid, name)
                 )
                 db.execSQL(
-                    "UPDATE $TABLE_REMOTE_DEVICES SET name = ? WHERE uuid = ?",
-                    arrayOf<Any>(name, uuid)
+                    "UPDATE $TABLE_REMOTE_DEVICES SET name = ?, role = ?, is_tracking = CASE WHEN ? = 'logger' THEN is_tracking ELSE 0 END WHERE uuid = ?",
+                    arrayOf<Any>(name, role ?: SyncManager.LOGGER, role ?: SyncManager.LOGGER, uuid)
                 )
             }
             if (remote.isEmpty()) {
@@ -558,7 +561,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 val placeholders = remote.joinToString(",") { "?" }
                 db.execSQL(
                     "UPDATE $TABLE_REMOTE_DEVICES SET is_tracking = 0 WHERE uuid NOT IN ($placeholders)",
-                    remote.map { it.first }.toTypedArray()
+                    remote.map { it.uuid }.toTypedArray()
                 )
             }
             db.setTransactionSuccessful()
@@ -571,7 +574,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         val list = mutableListOf<RemoteDeviceRow>()
         readableDatabase.rawQuery(
             """SELECT d.uuid, d.name, d.is_tracking, d.last_sync_id, d.in_cal, d.in_stats,
-                      EXISTS(SELECT 1 FROM $TABLE_REMOTE_LOGS rl WHERE rl.device_uuid = d.uuid) AS has_local_logs
+                      EXISTS(SELECT 1 FROM $TABLE_REMOTE_LOGS rl WHERE rl.device_uuid = d.uuid) AS has_local_logs, d.role
                FROM $TABLE_REMOTE_DEVICES d
                ORDER BY d.name COLLATE NOCASE ASC, d.uuid ASC""",
             null
@@ -585,7 +588,8 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                         lastSyncId = cursor.getLong(3),
                         inCal = cursor.getInt(4) != 0,
                         inStats = cursor.getInt(5) != 0,
-                        hasLocalLogs = cursor.getInt(6) != 0
+                        hasLocalLogs = cursor.getInt(6) != 0,
+                        role = cursor.getString(7)
                     )
                 )
             }
@@ -595,11 +599,12 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
 
     fun getTrackedRemoteDevices(deviceUuid: String? = null): List<RemoteDeviceRow> {
         val list = mutableListOf<RemoteDeviceRow>()
-        val where = if (deviceUuid != null) "WHERE d.is_tracking = 1 AND d.uuid = ?" else "WHERE d.is_tracking = 1"
+        val where = "WHERE d.is_tracking = 1 AND d.role = 'logger'" +
+            if (deviceUuid != null) " AND d.uuid = ?" else ""
         val args = if (deviceUuid != null) arrayOf(deviceUuid) else null
         readableDatabase.rawQuery(
             """SELECT d.uuid, d.name, d.is_tracking, d.last_sync_id, d.in_cal, d.in_stats,
-                      EXISTS(SELECT 1 FROM $TABLE_REMOTE_LOGS rl WHERE rl.device_uuid = d.uuid) AS has_local_logs
+                      EXISTS(SELECT 1 FROM $TABLE_REMOTE_LOGS rl WHERE rl.device_uuid = d.uuid) AS has_local_logs, d.role
                FROM $TABLE_REMOTE_DEVICES d
                $where
                ORDER BY d.name COLLATE NOCASE ASC, d.uuid ASC""",
@@ -614,7 +619,8 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                         lastSyncId = cursor.getLong(3),
                         inCal = cursor.getInt(4) != 0,
                         inStats = cursor.getInt(5) != 0,
-                        hasLocalLogs = cursor.getInt(6) != 0
+                        hasLocalLogs = cursor.getInt(6) != 0,
+                        role = cursor.getString(7)
                     )
                 )
             }
@@ -643,7 +649,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             }
             if (tracking) {
                 db.execSQL(
-                    "UPDATE $TABLE_REMOTE_DEVICES SET is_tracking = 1, in_cal = 1, in_stats = 1 WHERE uuid = ?",
+                    "UPDATE $TABLE_REMOTE_DEVICES SET is_tracking = 1, in_cal = 1, in_stats = 1 WHERE uuid = ? AND role = 'logger'",
                     arrayOf<Any>(uuid)
                 )
             } else {
@@ -772,7 +778,8 @@ data class RemoteDeviceRow(
     val lastSyncId: Long,
     val inCal: Boolean,
     val inStats: Boolean,
-    val hasLocalLogs: Boolean = false
+    val hasLocalLogs: Boolean,
+    val role: String = SyncManager.LOGGER = false
 )
 
 data class RemoteLogRow(

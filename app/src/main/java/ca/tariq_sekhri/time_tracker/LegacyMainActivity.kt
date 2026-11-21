@@ -463,9 +463,9 @@ class LegacyMainActivity : AppCompatActivity() {
         if(!syncManager.hasServerIp() || isChangingSyncServer) {
             root.addView(card().apply {
                 addView(title("Connect to server").apply { textSize=17f })
-                addView(label("Enter your sync server IP to upload logs and pull from other devices.").apply { setPadding(0,dp(4),0,dp(10)) })
+                addView(label("Enter your sync server address to upload logs and pull from other devices.").apply { setPadding(0,dp(4),0,dp(10)) })
                 val row=LinearLayout(this@LegacyMainActivity).apply { gravity=Gravity.CENTER_VERTICAL }
-                val input=EditText(this@LegacyMainActivity).apply { setSingleLine(true); inputType=InputType.TYPE_CLASS_TEXT; setText(syncManager.getServerIp() ?: SyncManager.DEFAULT_SERVER_IP); setTextColor(Color.WHITE); backgroundTintList=android.content.res.ColorStateList.valueOf(purple) }
+                val input=EditText(this@LegacyMainActivity).apply { setSingleLine(true); inputType=InputType.TYPE_CLASS_TEXT; setText(syncManager.getServerIp() ?: ""); setTextColor(Color.WHITE); backgroundTintList=android.content.res.ColorStateList.valueOf(purple) }
                 val connect=button("Connect",true).apply { setOnClickListener { isEnabled=false; text="Checking…"; syncManager.checkServer(input.text.toString()) { result -> runOnUiThread { result.fold(onSuccess={ isChangingSyncServer=false; render(Page.SYNC) },onFailure={ isEnabled=true; text="Connect"; Toast.makeText(this@LegacyMainActivity,it.message ?: "Connection failed",Toast.LENGTH_LONG).show() }) } } } }
                 input.setOnEditorActionListener { _,_,_ -> connect.performClick(); true }; row.addView(input,LinearLayout.LayoutParams(0,dp(52),1f)); row.addView(connect,LinearLayout.LayoutParams(dp(98),dp(52)).apply { marginStart=dp(8) }); addView(row)
             })
@@ -487,9 +487,23 @@ class LegacyMainActivity : AppCompatActivity() {
                 addView(label("DEVICE NAME").apply { setPadding(0,dp(12),0,dp(4)) })
                 val deviceName=EditText(this@LegacyMainActivity).apply { setSingleLine(true); inputType=InputType.TYPE_CLASS_TEXT; setText(syncManager.defaultDeviceName()); setTextColor(Color.WHITE); backgroundTintList=android.content.res.ColorStateList.valueOf(purple) }
                 addView(deviceName,LinearLayout.LayoutParams(-1,dp(52)))
-                addView(button("Register this device",true).apply { setOnClickListener { val name=deviceName.text.toString(); AlertDialog.Builder(this@LegacyMainActivity).setTitle("Register this device?").setMessage("Registering $name means uploading your logs to the server.").setNegativeButton("Cancel",null).setPositiveButton("Register") { _,_-> syncManager.register(name) { ok,message -> runOnUiThread { Toast.makeText(this@LegacyMainActivity,message,Toast.LENGTH_LONG).show(); if(ok) render(Page.SYNC) } } }.show() } },LinearLayout.LayoutParams(-1,dp(48)).apply { topMargin=dp(12) })
+                addView(button("Register this device", true).apply {
+                    setOnClickListener {
+                        val name = deviceName.text.toString()
+                        AlertDialog.Builder(this@LegacyMainActivity).setTitle("Device role")
+                            .setItems(arrayOf("Logger · record and share activity", "Consumer · view other devices’ activity")) { _, selected ->
+                                val role = if (selected == 0) SyncManager.LOGGER else SyncManager.CONSUMER
+                                syncManager.register(name, role) { ok, message ->
+                                    runOnUiThread {
+                                        Toast.makeText(this@LegacyMainActivity, message, Toast.LENGTH_LONG).show()
+                                        if (ok) render(Page.SYNC)
+                                    }
+                                }
+                            }.setNegativeButton("Cancel", null).show()
+                    }
+                }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(12) })
             }
-            else { addView(label("Local UUID\n${syncManager.getDeviceUuid() ?: "—"}").apply { setPadding(0,dp(10),0,0) }); if(!active) addView(button("Check approval").apply { setOnClickListener { syncManager.checkActivation { ok,message -> runOnUiThread { Toast.makeText(this@LegacyMainActivity,message,Toast.LENGTH_LONG).show(); if(ok) render(Page.SYNC) } } } },LinearLayout.LayoutParams(-1,dp(48)).apply { topMargin=dp(12) }) else addView(button("Reupload all logs").apply { setOnClickListener { syncManager.reuploadAllLogs { _,message -> runOnUiThread { Toast.makeText(this@LegacyMainActivity,message,Toast.LENGTH_LONG).show() } } } },LinearLayout.LayoutParams(-1,dp(48)).apply { topMargin=dp(12) }) }
+            else { addView(label("Local UUID\n${syncManager.getDeviceUuid() ?: "—"}").apply { setPadding(0,dp(10),0,0) }); if(!active) addView(button("Check approval").apply { setOnClickListener { syncManager.checkActivation { ok,message -> runOnUiThread { Toast.makeText(this@LegacyMainActivity,message,Toast.LENGTH_LONG).show(); if(ok) render(Page.SYNC) } } } },LinearLayout.LayoutParams(-1,dp(48)).apply { topMargin=dp(12) }) else if (syncManager.deviceRole() == SyncManager.LOGGER) addView(button("Reupload all logs").apply { setOnClickListener { syncManager.reuploadAllLogs { _,message -> runOnUiThread { Toast.makeText(this@LegacyMainActivity,message,Toast.LENGTH_LONG).show() } } } },LinearLayout.LayoutParams(-1,dp(48)).apply { topMargin=dp(12) }) }
         }); gap(root)
         if(active) root.addView(card().apply {
             val heading=LinearLayout(this@LegacyMainActivity).apply { gravity=Gravity.CENTER_VERTICAL; addView(title("Other devices").apply { textSize=17f },LinearLayout.LayoutParams(0,-2,1f)); addView(button("Refresh").apply { setOnClickListener { refreshSyncOtherDevices() } },LinearLayout.LayoutParams(dp(82),dp(40))) }; addView(heading)

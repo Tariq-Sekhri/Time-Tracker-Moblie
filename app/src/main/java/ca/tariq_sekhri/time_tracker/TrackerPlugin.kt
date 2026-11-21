@@ -106,14 +106,17 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                         invoke.resolve()
                     }
                     "sync.check" -> sync.checkServer(payload.getString("server")) { result ->
-                        result.fold({ invoke.resolveObject(it) }, { invoke.reject(it.message) })
+                        result.fold({
+                            host.runOnUiThread { ManualTimerSync.connect(context) }
+                            invoke.resolveObject(it)
+                        }, { invoke.reject(it.message) })
                     }
                     "sync.change" -> {
                         // Changing server resets only registration, never local logs/notes.
                         host.runOnUiThread { ManualTimerSync.disconnect() }
                         sync.unlockServer(); invoke.resolve()
                     }
-                    "sync.register" -> sync.register(payload.optString("name", sync.defaultDeviceName()), completion(invoke))
+                    "sync.register" -> sync.register(payload.optString("name", sync.defaultDeviceName()), payload.optString("role", sync.deviceRole()), completion(invoke))
                     "sync.approval" -> sync.checkActivation(completion(invoke))
                     "sync.now" -> sync.sync(completion(invoke))
                     "sync.reupload" -> sync.reuploadAllLogs(completion(invoke))
@@ -182,7 +185,8 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         "in_cal" to device.inCal,
         "in_stats" to device.inStats,
         "available_on_server" to device.availableOnServer,
-        "has_local_logs" to device.hasLocalLogs
+        "has_local_logs" to device.hasLocalLogs,
+        "role" to device.role
     )
 
     private fun state(firstLogMs: Long?, devices: List<Map<String, Any?>>): Map<String, Any?> = mapOf(
@@ -194,7 +198,7 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             mapOf("notes_enabled" to prefs.getBoolean("notes_enabled", true), "use_bar_usage_chart" to prefs.getBoolean("use_bar_usage_chart", false))),
         "googleCalendar" to mapOf("allowed" to googleCalendar.allowed(), "selected" to googleCalendar.selected().sorted()),
         "sync" to mapOf("server" to sync.getServerIp(), "registered" to sync.isRegistered(), "active" to sync.isActive(),
-            "uuid" to sync.getDeviceUuid(), "name" to sync.getLocalDeviceName(), "nextSyncSeconds" to sync.secondsUntilNextAutoPush()),
+            "role" to sync.deviceRole(), "uuid" to sync.getDeviceUuid(), "name" to sync.getLocalDeviceName(), "nextSyncSeconds" to sync.secondsUntilNextAutoPush()),
         "devices" to devices,
         "timer" to ManualTimerSync.timer, "timerStatus" to ManualTimerSync.status.name,
         "manualEntries" to ManualTimerStore.entries(context),

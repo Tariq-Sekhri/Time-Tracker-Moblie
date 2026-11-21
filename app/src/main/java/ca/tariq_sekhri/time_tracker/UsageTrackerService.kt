@@ -65,6 +65,12 @@ class UsageTrackerService : Service() {
 
     private fun tick() {
         val now = System.currentTimeMillis()
+        if (SyncManager.isConsumer(this)) {
+            finishActive(now, "CONSUMER_MODE")
+            foregroundEntry = null
+            lastEventMs = now
+            return
+        }
         val from = if (lastEventMs == 0L) now - 60_000L else lastEventMs
         val events = usageStats.queryEvents(from, now)
         val event = UsageEvents.Event()

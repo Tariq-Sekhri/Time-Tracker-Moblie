@@ -21,6 +21,11 @@ class UsageLogImporter(private val context: Context) {
 
     fun importNow(nowMs: Long = System.currentTimeMillis()): UsageImportResult =
         synchronized(importLock) {
+            if (SyncManager.isConsumer(context)) {
+                savePending(null)
+                prefs.edit().putLong(PREF_CHECKPOINT_MS, nowMs).apply()
+                return@synchronized UsageImportResult(0, false)
+            }
             if (!hasUsageAccess(context)) {
                 return@synchronized UsageImportResult(0, false)
             }

@@ -86,7 +86,7 @@ class SyncActivity : AppCompatActivity() {
         content.addView(setupSection)
 
         setupSection.addView(TextView(this).apply {
-            text = "No server configured. Enter a server IP."
+            text = "No server configured. Enter a server address."
             setTextColor(Color.parseColor("#9CA3AF"))
             textSize = 14f
         })
@@ -101,7 +101,7 @@ class SyncActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             inputType = InputType.TYPE_CLASS_TEXT
             backgroundTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-            setText(syncManager.getServerIp() ?: SyncManager.DEFAULT_SERVER_IP)
+            setText(syncManager.getServerIp() ?: "")
             setSingleLine(true)
             setOnEditorActionListener { _, _, _ -> checkServer(); true }
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
@@ -275,7 +275,7 @@ class SyncActivity : AppCompatActivity() {
         tvRegisteredBadge.setBackgroundColor(
             Color.parseColor(if (active) "#14532D" else "#78350F")
         )
-        btnReupload.visibility = if (active) View.VISIBLE else View.GONE
+        btnReupload.visibility = if (active && syncManager.deviceRole() == SyncManager.LOGGER) View.VISIBLE else View.GONE
         btnReupload.isEnabled = active && !isSyncing
         btnPush.isEnabled = active && !isSyncing
 
@@ -315,7 +315,7 @@ class SyncActivity : AppCompatActivity() {
     private fun checkServer() {
         val ip = editIp.text.toString().trim()
         if (ip.isEmpty()) {
-            showServerError("Enter a server IP")
+            showServerError("Enter a server address")
             return
         }
 
@@ -350,19 +350,20 @@ class SyncActivity : AppCompatActivity() {
             return
         }
         AlertDialog.Builder(this)
-            .setTitle("Register this device?")
-            .setMessage("Registering means uploading your logs to the server.")
+            .setTitle("Device role")
+            .setItems(arrayOf("Logger · record and share activity", "Consumer · view other devices’ activity")) { _, selected ->
+                registerDevice(if (selected == 0) SyncManager.LOGGER else SyncManager.CONSUMER)
+            }
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Register") { _, _ -> registerDevice() }
             .show()
     }
 
-    private fun registerDevice() {
+    private fun registerDevice(role: String) {
         btnRegister.isEnabled = false
         tvOperationStatus.text = "Registering..."
         tvOperationStatus.setTextColor(Color.parseColor("#FBBF24"))
 
-        syncManager.register { success, message ->
+        syncManager.register(role = role) { success, message ->
             runOnUiThread {
                 btnRegister.isEnabled = true
                 tvOperationStatus.text = message
@@ -446,17 +447,23 @@ class SyncActivity : AppCompatActivity() {
     }
 
     private fun changeServer() {
+        val address = EditText(this).apply {
+            setSingleLine(true)
+            setText(syncManager.getServerIp().orEmpty())
+        }
         AlertDialog.Builder(this)
-            .setTitle("Change server?")
-            .setMessage("This clears your server connection and device registration.")
+            .setTitle("Server address")
+            .setView(address)
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Change") { _, _ ->
-                syncManager.unlockServer()
-                isSyncing = false
-                tvOperationStatus.text = ""
-                updateUiState()
-            }
-            .show()
+            .setPositiveButton("Connect") { _, _ ->
+                syncManager.checkServer(address.text.toString()) { result ->
+                    runOnUiThread {
+                        result.onFailure { error ->
+                            Toast.makeText(this, error.message ?: "Connection failed", Toast.LENGTH_LONG).show()
+                        }.onSuccess { updateUiState() }
+                    }
+                }
+            }.show()
     }
 
     private fun showServerError(message: String?) {

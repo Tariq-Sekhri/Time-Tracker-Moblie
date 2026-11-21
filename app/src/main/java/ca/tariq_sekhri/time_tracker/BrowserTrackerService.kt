@@ -20,6 +20,10 @@ class BrowserTrackerService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (SyncManager.isConsumer(this)) {
+            closeActiveSession("CONSUMER_MODE")
+            return
+        }
         val packageName = event.packageName?.toString() ?: return
 
         // If user moved to a non-browser app, finalize any active browser session

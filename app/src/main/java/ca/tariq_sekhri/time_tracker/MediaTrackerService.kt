@@ -235,6 +235,10 @@ class MediaTrackerService : NotificationListenerService() {
 
     private fun handleMediaState(controller: MediaController) {
         val packageName = controller.packageName
+        if (SyncManager.isConsumer(this)) {
+            closeSession(packageName, "CONSUMER_MODE")
+            return
+        }
         val playbackState = controller.playbackState
         val now = System.currentTimeMillis()
 
