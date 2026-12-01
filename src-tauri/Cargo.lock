@@ -3331,6 +3331,7 @@ dependencies = [
 name = "time-tracker-mobile"
 version = "0.5.4"
 dependencies = [
+ "regex",
  "serde_json",
  "tauri",
  "tauri-build",

@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
@@ -15,6 +16,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.Executors
 
 /** The only bridge exposed to the bundled React UI. Credentials stay in Kotlin. */
@@ -49,6 +51,11 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                     }
                     "logs" -> invoke.resolveObject(logs(payload))
                     "usage" -> invoke.resolveObject(usage(payload))
+                    "calendar.desktopProfile" -> {
+                        val debuggable = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+                        val file = File(context.filesDir, "desktop-calendar-profile.json")
+                        if (debuggable && file.isFile) invoke.resolveObject(file.readText()) else invoke.resolve()
+                    }
                     "calendar.permission" -> host.runOnUiThread {
                         try {
                             when (getPermissionState("calendar")) {
@@ -83,7 +90,98 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                             host.startActivity(Intent(action)); null
                         }
                     }
-                    "settings.save" -> { saveSettings(payload); invoke.resolve() }
+                    "settings.save" -> {
+                        AppRulesStore.editLocal(context, changed = { it }) { saveSettings(payload) }
+                        invoke.resolve()
+                    }
+                    "rules.get" -> invoke.resolveObject(rulesPayload())
+                    "rules.category.create" -> {
+                        val id = AppRulesStore.editLocal(context) {
+                            db.insertCategory(
+                                name = payload.getString("name"),
+                                priority = payload.optInt("priority", 0),
+                                color = if (payload.isNull("color")) null else payload.optString("color").takeIf { it.isNotBlank() },
+                                parentId = if (payload.isNull("parent_id")) null else payload.getLong("parent_id"),
+                                regexEnabled = payload.optBoolean("regex_enabled", true),
+                                isVisible = payload.optBoolean("is_visible", true),
+                                inStats = payload.optBoolean("in_stats", true)
+                            )
+                        }
+                        invoke.resolveObject(id)
+                    }
+                    "rules.category.update" -> {
+                        AppRulesStore.editLocal(context) {
+                            db.updateCategory(
+                                id = payload.getLong("id"),
+                                name = payload.getString("name"),
+                                priority = payload.optInt("priority", 0),
+                                color = if (payload.isNull("color")) null else payload.optString("color").takeIf { it.isNotBlank() },
+                                regexEnabled = payload.optBoolean("regex_enabled", true),
+                                isVisible = payload.optBoolean("is_visible", true),
+                                inStats = payload.optBoolean("in_stats", true)
+                            )
+                        }
+                        invoke.resolve()
+                    }
+                    "rules.category.delete" -> {
+                        AppRulesStore.editLocal(context) {
+                            db.deleteCategory(
+                                id = payload.getLong("id"),
+                                cascade = payload.optBoolean("cascade", true)
+                            )
+                        }
+                        invoke.resolve()
+                    }
+                    "rules.regex.create" -> {
+                        val id = AppRulesStore.editLocal(context) {
+                            db.insertCategoryRegex(
+                                categoryId = payload.getLong("category_id"),
+                                pattern = payload.getString("pattern")
+                            )
+                        }
+                        invoke.resolveObject(id)
+                    }
+                    "rules.regex.update" -> {
+                        AppRulesStore.editLocal(context) {
+                            db.updateCategoryRegex(
+                                id = payload.getLong("id"),
+                                categoryId = payload.getLong("category_id"),
+                                pattern = payload.getString("pattern")
+                            )
+                        }
+                        invoke.resolve()
+                    }
+                    "rules.regex.delete" -> {
+                        AppRulesStore.editLocal(context) {
+                            db.deleteCategoryRegex(payload.getLong("id"))
+                        }
+                        invoke.resolve()
+                    }
+                    "rules.group.create" -> {
+                        val id = AppRulesStore.editLocal(context) {
+                            db.insertAppGroup(
+                                name = payload.getString("name"),
+                                pattern = payload.getString("pattern")
+                            )
+                        }
+                        invoke.resolveObject(id)
+                    }
+                    "rules.group.update" -> {
+                        AppRulesStore.editLocal(context) {
+                            db.updateAppGroup(
+                                id = payload.getLong("id"),
+                                name = payload.getString("name"),
+                                pattern = payload.getString("pattern")
+                            )
+                        }
+                        invoke.resolve()
+                    }
+                    "rules.group.delete" -> {
+                        AppRulesStore.editLocal(context) {
+                            db.deleteAppGroup(payload.getLong("id"))
+                        }
+                        invoke.resolve()
+                    }
                     "notes.get" -> invoke.resolveObject(mapOf("enabled" to prefs.getBoolean("notes_enabled", true),
                         "text" to context.getSharedPreferences(NotesStore.PREFS, Context.MODE_PRIVATE).getString(NotesStore.CONTENT, "")))
                     "notes.save" -> invoke.resolveObject(NotesStore.save(context, payload.getString("text"),
@@ -91,12 +189,30 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                     "skipped.list" -> invoke.resolveObject(db.getSkippedApps())
                     "skipped.count" -> invoke.resolveObject(db.countMatchingLogs(payload.getString("pattern")))
                     "skipped.add" -> {
-                        val pattern = payload.getString("pattern").trim()
-                        require(pattern.isNotEmpty() && pattern.length <= 500) { "Enter a pattern up to 500 characters" }
-                        invoke.resolveObject(db.addSkippedApp(pattern))
+                        val pattern = payload.getString("pattern")
+                        val count = AppRulesStore.editLocal(context) {
+                            db.addSkippedApp(pattern)
+                        }
+                        invoke.resolveObject(count)
                     }
-                    "skipped.delete" -> { db.deleteSkippedApp(payload.getLong("id")); invoke.resolve() }
-                    "skipped.clear" -> { db.deleteAllSkippedApps(); invoke.resolve() }
+                    "skipped.update" -> {
+                        AppRulesStore.editLocal(context) {
+                            db.updateSkippedApp(payload.getLong("id"), payload.getString("pattern"))
+                        }
+                        invoke.resolve()
+                    }
+                    "skipped.delete" -> {
+                        AppRulesStore.editLocal(context) {
+                            db.deleteSkippedApp(payload.getLong("id"))
+                        }
+                        invoke.resolve()
+                    }
+                    "skipped.clear" -> {
+                        AppRulesStore.editLocal(context) {
+                            db.deleteAllSkippedApps()
+                        }
+                        invoke.resolve()
+                    }
                     "log.delete" -> {
                         val id = payload.getLong("id")
                         val isRemote = payload.optBoolean("is_remote", false)
@@ -111,21 +227,49 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                             invoke.resolveObject(it)
                         }, { invoke.reject(it.message) })
                     }
+                    "sync.setLevel" -> {
+                        val saved = sync.setSyncLevel(payload.optString("level", AppRulesStore.LEVEL_STANDARD))
+                        invoke.resolveObject(saved)
+                    }
                     "sync.change" -> {
                         // Changing server resets only registration, never local logs/notes.
                         host.runOnUiThread { ManualTimerSync.disconnect() }
                         sync.unlockServer(); invoke.resolve()
                     }
                     "sync.register" -> sync.register(payload.optString("name", sync.defaultDeviceName()), payload.optString("role", sync.deviceRole()), completion(invoke))
+                    "sync.connectToken" -> sync.connectWithToken(payload.getString("token"), completion(invoke))
                     "sync.approval" -> sync.checkActivation(completion(invoke))
                     "sync.now" -> sync.sync(completion(invoke))
                     "sync.reupload" -> sync.reuploadAllLogs(completion(invoke))
+                    "sync.resetLocal" -> {
+                        val latch = java.util.concurrent.CountDownLatch(1)
+                        host.runOnUiThread {
+                            ManualTimerSync.disconnect()
+                            latch.countDown()
+                        }
+                        latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                        val result = sync.resetLocalChangesBlocking()
+                        if (result.successful) {
+                            host.runOnUiThread { ManualTimerSync.connect(context) }
+                            invoke.resolveObject(result.message)
+                        } else {
+                            invoke.reject(result.message)
+                        }
+                    }
                     "sync.devices" -> invoke.resolveObject(sync.getDevicesBlocking(refreshFromServer = true).map(::managedDeviceMap))
                     "sync.subscribe" -> {
                         val uuid = payload.getString("uuid")
                         val name = if (payload.isNull("name")) null else payload.optString("name").takeIf { it.isNotBlank() }
                         sync.subscribeDeviceBlocking(uuid, name).fold(
                             { count -> invoke.resolveObject(mapOf("downloaded" to count)) },
+                            { error -> invoke.reject(error.message ?: "Could not subscribe") }
+                        )
+                    }
+                    "sync.subscribeAll" -> {
+                        sync.subscribeAllLoggersBlocking().fold(
+                            { (subscribed, downloaded) ->
+                                invoke.resolveObject(mapOf("subscribed" to subscribed, "downloaded" to downloaded))
+                            },
                             { error -> invoke.reject(error.message ?: "Could not subscribe") }
                         )
                     }
@@ -143,7 +287,7 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                     "manual.category.create" -> {
                         val name = ManualTimerStore.createCategory(context, payload.getString("name"),
                             if (payload.isNull("parent")) null else payload.getString("parent"))
-                        ManualTimerSync.pushPending()
+                        if (!sync.isReadOnly()) ManualTimerSync.pushPending()
                         invoke.resolveObject(name)
                     }
                     "timer.save", "timer.stop" -> host.runOnUiThread {
@@ -198,7 +342,9 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             mapOf("notes_enabled" to prefs.getBoolean("notes_enabled", true), "use_bar_usage_chart" to prefs.getBoolean("use_bar_usage_chart", false))),
         "googleCalendar" to mapOf("allowed" to googleCalendar.allowed(), "selected" to googleCalendar.selected().sorted()),
         "sync" to mapOf("server" to sync.getServerIp(), "registered" to sync.isRegistered(), "active" to sync.isActive(),
-            "role" to sync.deviceRole(), "uuid" to sync.getDeviceUuid(), "name" to sync.getLocalDeviceName(), "nextSyncSeconds" to sync.secondsUntilNextAutoPush()),
+            "role" to sync.deviceRole(), "syncLevel" to sync.syncLevel(), "uuid" to sync.getDeviceUuid(), "name" to sync.getLocalDeviceName(),
+            "nextSyncSeconds" to sync.secondsUntilNextAutoPush(), "readOnly" to sync.isReadOnly(),
+            "hasLocalChanges" to sync.hasLocalChanges()),
         "devices" to devices,
         "timer" to ManualTimerSync.timer, "timerStatus" to ManualTimerSync.status.name,
         "manualEntries" to ManualTimerStore.entries(context),
@@ -206,13 +352,64 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         "version" to host.packageManager.getPackageInfo(context.packageName, 0).versionName,
         "firstLogMs" to firstLogMs)
 
-    private fun saveSettings(payload: JSONObject) {
+    private fun rulesPayload(): Map<String, Any> {
+        val regexes = db.getCategoryRegexes()
+        val groups = db.getAppGroups()
+        val skipped = db.getSkippedApps()
+        val patterns = regexes.map { it.pattern } + groups.map { it.pattern } + skipped.map { it.pattern }
+        return mapOf(
+            "categories" to db.getCategories().map {
+                mapOf(
+                    "id" to it.id,
+                    "name" to it.name,
+                    "priority" to it.priority,
+                    "color" to it.color,
+                    "regex_enabled" to it.regexEnabled,
+                    "is_visible" to it.isVisible,
+                    "in_stats" to it.inStats,
+                    "parent_id" to it.parentId
+                )
+            },
+            "regexes" to regexes.map {
+                mapOf(
+                    "id" to it.id,
+                    "category_id" to it.categoryId,
+                    "pattern" to it.pattern
+                )
+            },
+            "appGroups" to groups.map {
+                mapOf(
+                    "id" to it.id,
+                    "name" to it.name,
+                    "pattern" to it.pattern
+                )
+            },
+            "skippedApps" to skipped.map {
+                mapOf(
+                    "id" to it.id,
+                    "pattern" to it.pattern
+                )
+            },
+            "unsupportedPatterns" to patterns.distinct().filter {
+                runCatching { AppRulesEngine.validatePattern(it) }.isFailure
+            }
+        )
+    }
+
+    private fun saveSettings(payload: JSONObject): Boolean {
+        val syncedKeys = setOf("day_start_hour", "min_log_duration", "max_attach_distance", "lookahead_window", "min_timeblock_duration")
+        var groupingChanged = false
         val editor = prefs.edit()
         payload.keys().forEach { key ->
             when {
                 integerSettings.containsKey(key) -> {
                     val value = payload.getInt(key)
-                    require(value >= 0 && value <= if (key == "day_start_hour") 23 else 86400) { "Invalid value for $key" }
+                    val minimum = if (key == "min_log_duration" || key == "min_timeblock_duration") 1 else 0
+                    val maximum = if (key == "day_start_hour") 23 else 86400
+                    require(value in minimum..maximum) { "Invalid value for $key" }
+                    if (key in syncedKeys && prefs.getInt(key, integerSettings[key]!!) != value) {
+                        groupingChanged = true
+                    }
                     editor.putInt(key, value)
                 }
                 key == "notes_enabled" || key == "use_bar_usage_chart" -> editor.putBoolean(key, payload.getBoolean(key))
@@ -220,6 +417,7 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             }
         }
         check(editor.commit()) { "Could not save settings" }
+        return groupingChanged
     }
 
     private fun range(payload: JSONObject): Pair<Long, Long> {
@@ -240,12 +438,13 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         val requestedDeviceUuid = if (payload.isNull("deviceUuid")) null else payload.optString("deviceUuid").takeIf { it.isNotBlank() }
         val remoteDevices = db.getRemoteDevices()
         val remoteNameByUuid = remoteDevices.associate { it.uuid to it.name }
-        val localUuid = sync.getDeviceUuid() ?: RemoteLogSync.LOCAL_DEVICE_KEY
+        val localFilterUuid = sync.localDeviceFilterUuid()
+        val localUuid = localFilterUuid ?: RemoteLogSync.LOCAL_DEVICE_KEY
         val localName = sync.getLocalDeviceName()
         val selection = RemoteLogSync.resolveDeviceFilter(
             scope = scope,
             requestedDeviceUuid = requestedDeviceUuid,
-            localUuid = sync.getDeviceUuid(),
+            localUuid = localFilterUuid,
             localInCal = sync.isLocalInCal(),
             localInStats = sync.isLocalInStats(),
             remoteDevices = remoteDevices
@@ -329,22 +528,30 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         val selection = RemoteLogSync.resolveDeviceFilter(
             scope = scope,
             requestedDeviceUuid = requestedDeviceUuid,
-            localUuid = sync.getDeviceUuid(),
+            localUuid = sync.localDeviceFilterUuid(),
             localInCal = sync.isLocalInCal(),
             localInStats = sync.isLocalInStats(),
             remoteDevices = db.getRemoteDevices()
         )
-        val apps = linkedMapOf<String, MutableMap<String, Any>>()
+        val apps = linkedMapOf<Triple<Boolean, String?, String>, MutableMap<String, Any>>()
+        val localPackagesByLabel = mutableMapOf<String, MutableSet<String>>()
         val days = linkedMapOf<String, Long>()
         var total = 0L
 
-        fun accumulateUsage(pkg: String, label: String, rawStart: Long, rawEnd: Long, rawDuration: Long, isRemote: Boolean) {
+        fun accumulateUsage(pkg: String, display: String, group: String?, rawStart: Long, rawEnd: Long, rawDuration: Long, isRemote: Boolean) {
             val from = maxOf(start, rawStart)
             val to = minOf(end, rawEnd)
             val seconds = minOf(rawDuration, maxOf(0L, (to - from) / 1000L))
             if (seconds <= 0L) return
-            val row = apps.getOrPut(label) { mutableMapOf("packageName" to pkg, "label" to label, "seconds" to 0L) }
-            if (!isRemote) row["packageName"] = pkg
+            if (group == null && !isRemote && !browserOnly) {
+                localPackagesByLabel.getOrPut(display) { mutableSetOf() }.add(pkg)
+            }
+            // Remote logs only carry a display name. Combine with a local app only when that name is unambiguous.
+            val packageIdentity = if (group != null) null else if (isRemote) localPackagesByLabel[display]?.singleOrNull() else pkg
+            val label = group ?: display
+            val row = apps.getOrPut(Triple(group != null, packageIdentity, label)) {
+                mutableMapOf("packageName" to (group?.let { "group:$it" } ?: packageIdentity ?: pkg), "label" to label, "seconds" to 0L)
+            }
             row["seconds"] = (row["seconds"] as Long) + seconds
             total += seconds
             // Split across local calendar days, respecting the configured start hour and DST.
@@ -365,6 +572,9 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             }
         }
 
+        val skippedPatterns = db.getSkippedApps().map { it.pattern }
+        val appGroups = db.getAppGroups().asReversed().map { AppRulesEngine.SyncedAppGroup(it.name, it.pattern) }
+
         if (selection.includeLocal) {
             // Iterate the range without sending the full log history across the bridge.
             db.readableDatabase.rawQuery("""SELECT package_name, app_label, start_timestamp,
@@ -373,9 +583,12 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                 arrayOf(end.toString(), start.toString())).use { cursor ->
                 while (cursor.moveToNext()) {
                     val pkg = cursor.getString(0)
+                    val rawAppLabel = cursor.getString(1)
+                    if (skippedPatterns.any { AppRulesEngine.matchesSkipped(it, pkg, rawAppLabel ?: appName(pkg)) }) continue
                     if (browserOnly && !BrowserTitleCache.isBrowserPackage(pkg)) continue
-                    val label = if (browserOnly) cursor.getString(1) ?: appName(pkg) else appName(pkg)
-                    accumulateUsage(pkg, label, cursor.getLong(2), cursor.getLong(3), cursor.getLong(4), isRemote = false)
+                    val rawDisplay = if (browserOnly) rawAppLabel ?: appName(pkg) else appName(pkg)
+                    val group = AppRulesEngine.matchingAppGroup(rawDisplay, appGroups)
+                    accumulateUsage(pkg, rawDisplay, group, cursor.getLong(2), cursor.getLong(3), cursor.getLong(4), isRemote = false)
                 }
             }
         }
@@ -387,9 +600,11 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                   AND start_timestamp < CAST(? AS INTEGER) AND end_timestamp > CAST(? AS INTEGER)""",
                 args).use { cursor ->
                 while (cursor.moveToNext()) {
-                    val app = cursor.getString(0)
-                    if (browserOnly && !RemoteLogSync.isBrowserAppName(app)) continue
-                    accumulateUsage(app, app, cursor.getLong(1), cursor.getLong(2), cursor.getLong(3), isRemote = true)
+                    val rawApp = cursor.getString(0)
+                    if (skippedPatterns.any { AppRulesEngine.matchesSkipped(it, rawApp, rawApp) }) continue
+                    if (browserOnly && !RemoteLogSync.isBrowserAppName(rawApp)) continue
+                    val group = AppRulesEngine.matchingAppGroup(rawApp, appGroups)
+                    accumulateUsage(rawApp, rawApp, group, cursor.getLong(1), cursor.getLong(2), cursor.getLong(3), isRemote = true)
                 }
             }
         }

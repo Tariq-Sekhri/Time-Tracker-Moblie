@@ -16,14 +16,20 @@ function run(command, args, cwd = root) {
     if (result.status !== 0) process.exit(result.status ?? 1);
 }
 const [mode, ...args] = process.argv.slice(2);
-if (mode === "check") {
-    run("cargo", ["fmt", "--manifest-path", "src-tauri/Cargo.toml", "--check"]);
-    run("cargo", ["clippy", "--manifest-path", "src-tauri/Cargo.toml", "--target", "aarch64-linux-android", "--", "-D", "warnings"]);
+if (mode === "check" || mode === "regression-test-apk") {
+    if (mode === "check") {
+        run("cargo", ["fmt", "--manifest-path", "src-tauri/Cargo.toml", "--check"]);
+        run("cargo", ["clippy", "--manifest-path", "src-tauri/Cargo.toml", "--target", "aarch64-linux-android", "--", "-D", "warnings"]);
+    } else if (env.TT_REGRESSION_ANDROID !== "1") {
+        throw new Error("Regression instrumentation requires the isolated regression package.");
+    }
     const project = path.join(root, "src-tauri", "gen", "android");
     if (!existsSync(path.join(project, "tauri.settings.gradle"))) throw new Error("Build an Android APK first to initialize the native dependency paths.");
     const java = env.JAVA_HOME ? path.join(env.JAVA_HOME, "bin", process.platform === "win32" ? "java.exe" : "java") : "java";
     run(java, ["-classpath", path.join(project, "gradle", "wrapper", "gradle-wrapper.jar"), "org.gradle.wrapper.GradleWrapperMain",
-        ":app:testUniversalDebugUnitTest", ":app:lintUniversalDebug", "--console=plain"], project);
+        // The Rust tasks only run under `tauri android build`; the regression APK build already produced the native library.
+        ...(mode === "check" ? [":app:testUniversalDebugUnitTest", ":app:lintUniversalDebug"] : [":app:assembleUniversalDebugAndroidTest", "-x", "rustBuildUniversalDebug"]),
+        "--console=plain"], project);
 } else {
     if (!existsSync(path.join(root, "..", "time tracker", "src", "mobile", "main.tsx"))) throw new Error("Clone the matching time_tracker React repository beside this checkout as 'time tracker'.");
     if (mode === "build" && !args.includes("--debug")) {
@@ -35,10 +41,13 @@ if (mode === "check") {
             if (!(properties[key] || properties[variable] || env[variable])) throw new Error(`Release signing is missing ${key}; configure signing/keystore.properties or ${variable}.`);
         }
     }
-    run(process.execPath, [path.join(root, "node_modules", "@tauri-apps", "cli", "tauri.js"), "android", mode || "build", ...args]);
+    // Tauri rewrites the debug suffix in build.gradle.kts from config, so regression builds override it here.
+    const regression = env.TT_REGRESSION_ANDROID === "1" && args.includes("--debug")
+        ? ["--config", JSON.stringify({bundle: {android: {debugApplicationIdSuffix: ".regression"}}})] : [];
+    run(process.execPath, [path.join(root, "node_modules", "@tauri-apps", "cli", "tauri.js"), "android", mode || "build", ...args, ...regression]);
     if (mode === "build") {
         const debug = args.includes("--debug");
-        const expectedId = `ca.sekhrit.timetracker${debug ? ".dev" : ""}`;
+        const expectedId = `ca.sekhrit.timetracker${debug ? (env.TT_REGRESSION_ANDROID === "1" ? ".regression" : ".dev") : ""}`;
         const variant = debug ? "universalDebug" : "universalRelease";
         const manifest = path.join(root, "src-tauri", "gen", "android", "app", "build", "intermediates", "merged_manifests", variant, `process${variant[0].toUpperCase()}${variant.slice(1)}Manifest`, "AndroidManifest.xml");
         const contents = readFileSync(manifest, "utf8");

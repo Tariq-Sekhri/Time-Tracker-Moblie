@@ -14,10 +14,32 @@ object ManualTimerStore {
     private const val SEPARATOR = " \u203a "
     data class Entry(val session_id: String, val title: String, val project_name: String?,
         val start_time: Long, val end_time: Long, val synced: Boolean = false)
+    private data class ServerEntry(
+        val id: Long = 0L,
+        val session_id: String,
+        val title: String,
+        val project_name: String?,
+        val start_time: Long,
+        val end_time: Long
+    )
     private val lock = Any()
     private val syncLock = Any()
     private val gson = Gson()
     private fun prefs(context: Context) = context.getSharedPreferences("TimeTrackerManualTimers", Context.MODE_PRIVATE)
+    fun hasLocalChanges(context: Context): Boolean = synchronized(lock) {
+        running(context) != null || categories(context).any { it.pending } || entries(context).any { !it.synced }
+    }
+    fun resetLocal(context: Context) = synchronized(lock) {
+        check(
+            prefs(context).edit()
+                .remove("running")
+                .remove("entries")
+                .remove("categories")
+                .remove("entries_cursor")
+                .remove("entries_server")
+                .commit()
+        ) { "Could not reset manual timers" }
+    }
     fun categories(context: Context): List<Category> = synchronized(lock) {
         prefs(context).getString("categories", null)?.let { gson.fromJson(it, Array<Category>::class.java).toList() } ?: emptyList()
     }
@@ -60,12 +82,106 @@ object ManualTimerStore {
         val updated = if (all.any { it.session_id == entry.session_id }) all else all + entry
         check(prefs(context).edit().remove("running").putString("entries", gson.toJson(updated)).commit()) { "Could not record timer" }
     }
+    private fun requestBuilder(url: String, token: String, deviceUuid: String?): Request.Builder {
+        val builder = Request.Builder().url(url).header("Authorization", "Bearer $token")
+        if (!deviceUuid.isNullOrBlank()) builder.header("X-Device-UUID", deviceUuid)
+        return builder
+    }
+
+    /** Pulls categories and finished manual entries from the server without pushing local edits. */
+    fun pullFromServer(
+        context: Context,
+        client: OkHttpClient,
+        server: String,
+        token: String,
+        deviceUuid: String? = null
+    ): Int = synchronized(syncLock) {
+        client.newCall(requestBuilder("$server/v1/manual/projects", token, deviceUuid).get().build()).execute().use { response ->
+            when {
+                response.code == 404 || response.code == 405 -> Unit
+                !response.isSuccessful -> throw IOException("Manual category fetch failed (${response.code})")
+                else -> {
+                    val body = response.body?.string() ?: "[]"
+                    val list = gson.fromJson(body, Array<ManualTimerSync.Project>::class.java)?.toList() ?: emptyList()
+                    mergeCategories(context, list)
+                }
+            }
+        }
+        var cursor = synchronized(lock) {
+            val p = prefs(context)
+            if (p.getString("entries_server", null) != server) {
+                val localOnly = entries(context).filter { !it.synced }
+                check(
+                    p.edit()
+                        .putString("entries", gson.toJson(localOnly))
+                        .putString("entries_server", server)
+                        .putLong("entries_cursor", 0L)
+                        .commit()
+                ) { "Could not reset manual entries cursor" }
+                0L
+            } else {
+                p.getLong("entries_cursor", 0L)
+            }
+        }
+        var totalAdded = 0
+        while (true) {
+            val page: List<ServerEntry> = client.newCall(
+                requestBuilder("$server/v1/manual/entries?after=$cursor", token, deviceUuid).get().build()
+            ).execute().use { response ->
+                when {
+                    response.code == 404 || response.code == 405 -> return@synchronized totalAdded
+                    !response.isSuccessful -> throw IOException("Manual entries fetch failed (${response.code})")
+                    else -> {
+                        val body = response.body?.string() ?: "[]"
+                        gson.fromJson(body, Array<ServerEntry>::class.java)?.toList() ?: emptyList()
+                    }
+                }
+            }
+            if (page.isEmpty()) break
+            var nextCursor = cursor
+            synchronized(lock) {
+                val current = entries(context).toMutableList()
+                val existingIds = current.map { it.session_id }.toHashSet()
+                var addedHere = 0
+                for (item in page) {
+                    if (item.id > nextCursor) nextCursor = item.id
+                    if (item.session_id.isNotBlank() && existingIds.add(item.session_id)) {
+                        current.add(Entry(item.session_id, item.title, item.project_name, item.start_time, item.end_time, synced = true))
+                        addedHere++
+                    }
+                }
+                totalAdded += addedHere
+                current.sortBy { it.start_time }
+                check(
+                    prefs(context).edit()
+                        .putString("entries", gson.toJson(current))
+                        .putString("entries_server", server)
+                        .putLong("entries_cursor", nextCursor)
+                        .commit()
+                ) { "Could not save manual entries" }
+            }
+            if (page.size < 500 || nextCursor <= cursor) break
+            cursor = nextCursor
+        }
+        totalAdded
+    }
+
     /** Blocking, serialized across foreground and WorkManager sync; retries reuse session IDs. */
-    fun sync(context: Context, client: OkHttpClient, server: String, token: String) = synchronized(syncLock) {
+    fun sync(
+        context: Context,
+        client: OkHttpClient,
+        server: String,
+        token: String,
+        readOnly: Boolean = false,
+        deviceUuid: String? = null
+    ): Int = synchronized(syncLock) {
+        if (readOnly || SyncManager.isReadOnly(context)) {
+            return@synchronized pullFromServer(context, client, server, token, deviceUuid)
+        }
         val pending = categories(context).filter { it.pending }
         if (pending.isNotEmpty()) {
             val payload = pending.map { ManualTimerSync.Project(it.name, it.color) }
-            val request = Request.Builder().url("$server/v1/manual/projects").header("Authorization", "Bearer $token")
+            val request = requestBuilder("$server/v1/manual/projects", token, deviceUuid)
                 .put(gson.toJson(payload).toRequestBody("application/json".toMediaType())).build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("Manual category sync failed (${response.code})")
@@ -76,7 +192,7 @@ object ManualTimerStore {
             }
         }
         for (entry in entries(context).filter { !it.synced }) {
-            val request = Request.Builder().url("$server/v1/manual/entries").header("Authorization", "Bearer $token")
+            val request = requestBuilder("$server/v1/manual/entries", token, deviceUuid)
                 .post(gson.toJson(entry).toRequestBody("application/json".toMediaType())).build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("Manual timer sync failed (${response.code})")
@@ -89,5 +205,6 @@ object ManualTimerStore {
                 check(prefs(context).edit().putString("entries", gson.toJson(updated)).commit()) { "Could not save timer acknowledgement" }
             }
         }
+        0
     }
 }

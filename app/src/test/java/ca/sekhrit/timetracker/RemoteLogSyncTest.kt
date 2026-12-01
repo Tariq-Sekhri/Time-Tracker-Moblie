@@ -134,4 +134,40 @@ class RemoteLogSyncTest {
         assertTrue(RemoteLogSync.isBrowserAppName("Safari"))
         assertEquals(false, RemoteLogSync.isBrowserAppName("Visual Studio Code"))
     }
+
+    @Test
+    fun abortsStreamWhenServerIgnoresAfterCursor() {
+        val json = """[{"id":1,"device_uuid":"desk","app":"Code","timestamp":10,"duration":5},
+            {"id":2,"device_uuid":"desk","app":"Code","timestamp":20,"duration":5}]"""
+        var batches = 0
+        var threw = false
+        try {
+            RemoteLogSync.parseBackendLogStream(
+                JsonReader(StringReader(json)), gson, setOf("desk"), mapOf("desk" to 50L),
+                abortWhenCursorIgnored = true
+            ) { batches++ }
+        } catch (_: RemoteLogSync.CursorIgnoredException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertEquals(0, batches)
+
+        // A correct incremental response and a first-ever download (cursor 0) are never aborted.
+        val ok = RemoteLogSync.parseBackendLogStream(
+            JsonReader(StringReader("""[{"id":51,"device_uuid":"desk","app":"Code","timestamp":10,"duration":5}]""")),
+            gson, setOf("desk"), mapOf("desk" to 50L), abortWhenCursorIgnored = true
+        ) {}
+        assertEquals(1, ok.first)
+        val first = RemoteLogSync.parseBackendLogStream(
+            JsonReader(StringReader(json)), gson, setOf("desk"), mapOf("desk" to 0L), abortWhenCursorIgnored = true
+        ) {}
+        assertEquals(2, first.first)
+    }
+
+    @Test
+    fun legacyFetchBackoffExpires() {
+        assertTrue(RemoteLogSync.legacyFetchBackedOff(2_000L, 1_000L))
+        assertEquals(false, RemoteLogSync.legacyFetchBackedOff(1_000L, 1_000L))
+        assertEquals(false, RemoteLogSync.legacyFetchBackedOff(0L, 1_000L))
+    }
 }

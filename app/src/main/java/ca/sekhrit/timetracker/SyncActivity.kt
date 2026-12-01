@@ -275,7 +275,7 @@ class SyncActivity : AppCompatActivity() {
         tvRegisteredBadge.setBackgroundColor(
             Color.parseColor(if (active) "#14532D" else "#78350F")
         )
-        btnReupload.visibility = if (active && syncManager.deviceRole() == SyncManager.LOGGER) View.VISIBLE else View.GONE
+        btnReupload.visibility = if (active && !syncManager.isReadOnly() && syncManager.deviceRole() == SyncManager.LOGGER) View.VISIBLE else View.GONE
         btnReupload.isEnabled = active && !isSyncing
         btnPush.isEnabled = active && !isSyncing
 

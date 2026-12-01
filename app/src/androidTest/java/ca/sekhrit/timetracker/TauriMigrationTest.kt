@@ -73,7 +73,7 @@ class TauriMigrationTest {
     fun bundledUiPreservesNativeDataAndSyncContracts() {
         check(context.packageName == "ca.sekhrit.timetracker.dev") { "QA must never run against the production app" }
         val prefs = context.getSharedPreferences("TimeTrackerPrefs", 0)
-        prefs.edit().clear().putInt("day_start_hour", 6).commit()
+        prefs.edit().clear().putInt("day_start_hour", 6).putBoolean("sync_read_only", false).commit()
         context.getSharedPreferences(NotesStore.PREFS, 0).edit().clear().commit()
         val helper = DatabaseHelper(context)
         val now = System.currentTimeMillis()

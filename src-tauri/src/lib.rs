@@ -13,11 +13,26 @@ async fn mobile_request(
 ) -> Result<Value, String> {
     #[cfg(target_os = "android")]
     {
+        let payload = payload.unwrap_or(json!({}));
+        if matches!(
+            operation.as_str(),
+            "rules.regex.create"
+                | "rules.regex.update"
+                | "rules.group.create"
+                | "rules.group.update"
+                | "skipped.add"
+                | "skipped.update"
+        ) {
+            if let Some(pattern) = payload.get("pattern").and_then(Value::as_str) {
+                regex::Regex::new(pattern)
+                    .map_err(|_| "This pattern is not supported by Time Tracker sync".to_owned())?;
+            }
+        }
         app.state::<Tracker>()
             .0
             .run_mobile_plugin_async(
                 "request",
-                json!({ "operation": operation, "payload": payload.unwrap_or(json!({})) }),
+                json!({ "operation": operation, "payload": payload }),
             )
             .await
             .map_err(|error| error.to_string())

@@ -2,6 +2,7 @@ package ca.sekhrit.timetracker
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.sqlite.SQLiteConstraintException
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
@@ -9,12 +10,13 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
 
     companion object {
         private const val DATABASE_NAME = "time_tracker.db"
-        private const val DATABASE_VERSION = 13
+        private const val DATABASE_VERSION = 14
 
         const val TABLE_LOGS = "logs"
         const val TABLE_SKIPPED_APPS = "skipped_apps"
         const val TABLE_CATEGORIES = "categories"
         const val TABLE_REGEX = "category_regex"
+        const val TABLE_APP_GROUPS = "app_groups"
         const val TABLE_DELETED_LOGS = "deleted_logs"
         const val TABLE_REMOTE_DEVICES = "remote_devices"
         const val TABLE_REMOTE_LOGS = "remote_logs"
@@ -49,9 +51,15 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         const val COLUMN_CAT_NAME = "name"
         const val COLUMN_CAT_COLOR = "color"
         const val COLUMN_CAT_PRIORITY = "priority"
-        
+        const val COLUMN_CAT_PARENT_ID = "parent_id"
+        const val COLUMN_CAT_REGEX_ENABLED = "regex_enabled"
+        const val COLUMN_CAT_IS_VISIBLE = "is_visible"
+        const val COLUMN_CAT_IN_STATS = "in_stats"
+
         const val COLUMN_REG_CAT_ID = "category_id"
         const val COLUMN_REG_PATTERN = "pattern"
+
+        const val COLUMN_GROUP_NAME = "name"
     }
 
     override fun onCreate(db: SQLiteDatabase?) {
@@ -96,9 +104,14 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 $COLUMN_ID INTEGER PRIMARY KEY AUTOINCREMENT,
                 $COLUMN_CAT_NAME TEXT NOT NULL,
                 $COLUMN_CAT_COLOR TEXT,
-                $COLUMN_CAT_PRIORITY INTEGER NOT NULL DEFAULT 0
+                $COLUMN_CAT_PRIORITY INTEGER NOT NULL DEFAULT 0,
+                $COLUMN_CAT_PARENT_ID INTEGER,
+                $COLUMN_CAT_REGEX_ENABLED INTEGER NOT NULL DEFAULT 1,
+                $COLUMN_CAT_IS_VISIBLE INTEGER NOT NULL DEFAULT 1,
+                $COLUMN_CAT_IN_STATS INTEGER NOT NULL DEFAULT 1
             )
         """.trimIndent())
+        db?.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_sibling_name ON $TABLE_CATEGORIES (IFNULL($COLUMN_CAT_PARENT_ID, 0), $COLUMN_CAT_NAME)")
 
         db?.execSQL("""
             CREATE TABLE $TABLE_REGEX (
@@ -106,6 +119,14 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 $COLUMN_REG_CAT_ID INTEGER NOT NULL,
                 $COLUMN_REG_PATTERN TEXT NOT NULL,
                 FOREIGN KEY($COLUMN_REG_CAT_ID) REFERENCES $TABLE_CATEGORIES($COLUMN_ID)
+            )
+        """.trimIndent())
+
+        db?.execSQL("""
+            CREATE TABLE IF NOT EXISTS $TABLE_APP_GROUPS (
+                $COLUMN_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COLUMN_GROUP_NAME TEXT NOT NULL,
+                $COLUMN_PATTERN TEXT NOT NULL UNIQUE
             )
         """.trimIndent())
 
@@ -150,7 +171,9 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         // Removed default skipped apps per user request
     }
 
-    private fun insertDefaultCategories(db: SQLiteDatabase?) {
+    private fun insertDefaultCategories(db: SQLiteDatabase?, includeMiscellaneous: Boolean = true) {
+        if (db == null) return
+        if (includeMiscellaneous) ensureMiscellaneousCategory(db)
         val categories = listOf(
             Triple("Social", "#E91E63", 10),
             Triple("Watching", "#FF9800", 20),
@@ -172,15 +195,54 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 put(COLUMN_CAT_COLOR, color)
                 put(COLUMN_CAT_PRIORITY, priority)
             }
-            val catId = db?.insert(TABLE_CATEGORIES, null, values) ?: -1
-            regexes[name]?.forEach { pattern ->
-                val regValues = ContentValues().apply {
-                    put(COLUMN_REG_CAT_ID, catId)
-                    put(COLUMN_REG_PATTERN, ".*$pattern.*")
+            val catId = db.insert(TABLE_CATEGORIES, null, values)
+            if (catId >= 0L) {
+                regexes[name]?.forEach { pattern ->
+                    val regValues = ContentValues().apply {
+                        put(COLUMN_REG_CAT_ID, catId)
+                        put(COLUMN_REG_PATTERN, ".*$pattern.*")
+                    }
+                    db.insert(TABLE_REGEX, null, regValues)
                 }
-                db?.insert(TABLE_REGEX, null, regValues)
             }
         }
+    }
+
+    private fun ensureMiscellaneousCategory(db: SQLiteDatabase): Long {
+        val existingId = db.rawQuery(
+            "SELECT $COLUMN_ID FROM $TABLE_CATEGORIES WHERE $COLUMN_CAT_NAME = ? AND $COLUMN_CAT_PARENT_ID IS NULL LIMIT 1",
+            arrayOf(AppRulesEngine.FALLBACK_CATEGORY)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getLong(0) else null
+        }
+        val miscId = if (existingId != null) {
+            db.execSQL(
+                "UPDATE $TABLE_CATEGORIES SET $COLUMN_CAT_PRIORITY = 0 WHERE $COLUMN_ID = ?",
+                arrayOf<Any>(existingId)
+            )
+            existingId
+        } else {
+            val cv = ContentValues().apply {
+                put(COLUMN_CAT_NAME, AppRulesEngine.FALLBACK_CATEGORY)
+                put(COLUMN_CAT_COLOR, AppRulesEngine.DEFAULT_MISC_COLOR)
+                put(COLUMN_CAT_PRIORITY, 0)
+            }
+            db.insert(TABLE_CATEGORIES, null, cv)
+        }
+        if (miscId >= 0L) {
+            val hasCatchAll = db.rawQuery(
+                "SELECT 1 FROM $TABLE_REGEX WHERE $COLUMN_REG_CAT_ID = ? AND $COLUMN_REG_PATTERN = '.*' LIMIT 1",
+                arrayOf(miscId.toString())
+            ).use { it.moveToFirst() }
+            if (!hasCatchAll) {
+                val rv = ContentValues().apply {
+                    put(COLUMN_REG_CAT_ID, miscId)
+                    put(COLUMN_REG_PATTERN, ".*")
+                }
+                db.insert(TABLE_REGEX, null, rv)
+            }
+        }
+        return miscId
     }
 
     override fun onUpgrade(db: SQLiteDatabase?, oldVersion: Int, newVersion: Int) {
@@ -196,7 +258,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             } catch (e: Exception) {
                 // Column might already exist
             }
-            insertDefaultCategories(db)
+            insertDefaultCategories(db, includeMiscellaneous = false)
         }
         if (oldVersion < 11) {
             db?.execSQL("CREATE TABLE IF NOT EXISTS $TABLE_DELETED_LOGS ($COLUMN_ID INTEGER PRIMARY KEY)")
@@ -205,6 +267,55 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             createRemoteTables(db)
         } else if (oldVersion < 13) {
             db?.execSQL("ALTER TABLE $TABLE_REMOTE_DEVICES ADD COLUMN role TEXT NOT NULL DEFAULT 'logger'")
+        }
+        if (oldVersion < 14 && db != null) {
+            val existingCols = mutableSetOf<String>()
+            db.rawQuery("PRAGMA table_info($TABLE_CATEGORIES)", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    existingCols.add(cursor.getString(1))
+                }
+            }
+            if (COLUMN_CAT_PARENT_ID !in existingCols) {
+                db.execSQL("ALTER TABLE $TABLE_CATEGORIES ADD COLUMN $COLUMN_CAT_PARENT_ID INTEGER")
+            }
+            if (COLUMN_CAT_REGEX_ENABLED !in existingCols) {
+                db.execSQL("ALTER TABLE $TABLE_CATEGORIES ADD COLUMN $COLUMN_CAT_REGEX_ENABLED INTEGER NOT NULL DEFAULT 1")
+            }
+            if (COLUMN_CAT_IS_VISIBLE !in existingCols) {
+                db.execSQL("ALTER TABLE $TABLE_CATEGORIES ADD COLUMN $COLUMN_CAT_IS_VISIBLE INTEGER NOT NULL DEFAULT 1")
+            }
+            if (COLUMN_CAT_IN_STATS !in existingCols) {
+                db.execSQL("ALTER TABLE $TABLE_CATEGORIES ADD COLUMN $COLUMN_CAT_IN_STATS INTEGER NOT NULL DEFAULT 1")
+            }
+            db.execSQL(
+                """UPDATE $TABLE_REGEX
+                   SET $COLUMN_REG_CAT_ID = (
+                       SELECT MIN(kept.$COLUMN_ID)
+                       FROM $TABLE_CATEGORIES original
+                       JOIN $TABLE_CATEGORIES kept
+                         ON kept.$COLUMN_CAT_NAME = original.$COLUMN_CAT_NAME
+                        AND kept.$COLUMN_CAT_PARENT_ID IS original.$COLUMN_CAT_PARENT_ID
+                       WHERE original.$COLUMN_ID = $TABLE_REGEX.$COLUMN_REG_CAT_ID
+                   )
+                   WHERE $COLUMN_REG_CAT_ID IN (SELECT $COLUMN_ID FROM $TABLE_CATEGORIES)"""
+            )
+            db.execSQL(
+                """DELETE FROM $TABLE_CATEGORIES
+                   WHERE $COLUMN_ID NOT IN (
+                       SELECT MIN($COLUMN_ID)
+                       FROM $TABLE_CATEGORIES
+                       GROUP BY IFNULL($COLUMN_CAT_PARENT_ID, 0), $COLUMN_CAT_NAME
+                   )"""
+            )
+            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_sibling_name ON $TABLE_CATEGORIES (IFNULL($COLUMN_CAT_PARENT_ID, 0), $COLUMN_CAT_NAME)")
+            db.execSQL(
+                """CREATE TABLE IF NOT EXISTS $TABLE_APP_GROUPS (
+                    $COLUMN_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                    $COLUMN_GROUP_NAME TEXT NOT NULL,
+                    $COLUMN_PATTERN TEXT NOT NULL UNIQUE
+                )"""
+            )
+            ensureMiscellaneousCategory(db)
         }
     }
 
@@ -404,8 +515,9 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         val db = writableDatabase
         db.delete(TABLE_LOGS, null, null)
         db.delete(TABLE_SKIPPED_APPS, null, null)
-        db.delete(TABLE_CATEGORIES, null, null)
         db.delete(TABLE_REGEX, null, null)
+        db.delete(TABLE_CATEGORIES, null, null)
+        db.delete(TABLE_APP_GROUPS, null, null)
         db.delete(TABLE_DELETED_LOGS, null, null)
         db.delete(TABLE_REMOTE_LOGS, null, null)
         db.delete(TABLE_REMOTE_DEVICES, null, null)
@@ -454,16 +566,13 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
     }
 
     fun addSkippedApp(pattern: String): Long {
+        AppRulesEngine.validatePattern(pattern)
         val db = writableDatabase
 
         // 1. Delete existing logs that match the new pattern
         val logs = getAllLogs()
         val idsToDelete = logs.filter { entry ->
-            val target = listOfNotNull(entry.packageName, entry.appLabel).joinToString(" ")
-            pattern.trim().isNotEmpty() && (
-                target.contains(pattern, ignoreCase = true) ||
-                runCatching { Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(target) }.getOrDefault(false)
-            )
+            AppRulesEngine.matchesSkipped(pattern, entry.packageName, entry.appLabel)
         }.map { it.id }
 
         db.beginTransaction()
@@ -483,6 +592,22 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         }
     }
 
+    fun updateSkippedApp(id: Long, pattern: String) {
+        AppRulesEngine.validatePattern(pattern)
+        val values = ContentValues().apply { put(COLUMN_PATTERN, pattern) }
+        try {
+            val updated = writableDatabase.update(
+                TABLE_SKIPPED_APPS,
+                values,
+                "$COLUMN_ID=?",
+                arrayOf(id.toString())
+            )
+            require(updated > 0) { "Skipped app rule no longer exists" }
+        } catch (_: SQLiteConstraintException) {
+            throw IllegalArgumentException("This skipped app pattern already exists")
+        }
+    }
+
     private fun recordDeletedLogId(db: SQLiteDatabase, id: Long) {
         val values = ContentValues().apply { put(COLUMN_ID, id) }
         db.insertWithOnConflict(TABLE_DELETED_LOGS, null, values, SQLiteDatabase.CONFLICT_IGNORE)
@@ -497,13 +622,10 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
     }
 
     fun countMatchingLogs(pattern: String): Int {
+        if (pattern.trim().isEmpty()) return 0
         val logs = getAllLogs()
         return logs.count { entry ->
-            val target = listOfNotNull(entry.packageName, entry.appLabel).joinToString(" ")
-            pattern.trim().isNotEmpty() && (
-                target.contains(pattern, ignoreCase = true) ||
-                runCatching { Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(target) }.getOrDefault(false)
-            )
+            AppRulesEngine.matchesSkipped(pattern, entry.packageName, entry.appLabel)
         }
     }
 
@@ -701,6 +823,36 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         }
     }
 
+    fun clearRemoteDevicesAndLogs() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(TABLE_REMOTE_LOGS, null, null)
+            db.delete(TABLE_REMOTE_DEVICES, null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun clearAllDeletedLogs() {
+        writableDatabase.delete(TABLE_DELETED_LOGS, null, null)
+    }
+
+    fun resetTrackedRemoteLogsForRedownload() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL(
+                "DELETE FROM $TABLE_REMOTE_LOGS WHERE device_uuid IN (SELECT uuid FROM $TABLE_REMOTE_DEVICES WHERE is_tracking = 1)"
+            )
+            db.execSQL("UPDATE $TABLE_REMOTE_DEVICES SET last_sync_id = 0 WHERE is_tracking = 1")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun untrackAllRemoteDevices() {
         writableDatabase.execSQL("UPDATE $TABLE_REMOTE_DEVICES SET is_tracking = 0")
     }
@@ -769,6 +921,482 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         }
         return earliest
     }
+
+    fun getCategories(): List<CategoryRow> {
+        val list = mutableListOf<CategoryRow>()
+        readableDatabase.rawQuery(
+            """SELECT $COLUMN_ID, $COLUMN_CAT_NAME, $COLUMN_CAT_PRIORITY, $COLUMN_CAT_COLOR,
+                      $COLUMN_CAT_REGEX_ENABLED, $COLUMN_CAT_IS_VISIBLE, $COLUMN_CAT_IN_STATS, $COLUMN_CAT_PARENT_ID
+               FROM $TABLE_CATEGORIES
+               ORDER BY $COLUMN_CAT_PRIORITY DESC, $COLUMN_ID ASC""",
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                list.add(
+                    CategoryRow(
+                        id = cursor.getLong(0),
+                        name = cursor.getString(1),
+                        priority = cursor.getInt(2),
+                        color = if (cursor.isNull(3)) null else cursor.getString(3),
+                        regexEnabled = cursor.getInt(4) != 0,
+                        isVisible = cursor.getInt(5) != 0,
+                        inStats = cursor.getInt(6) != 0,
+                        parentId = if (cursor.isNull(7)) null else cursor.getLong(7)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun insertCategory(
+        name: String,
+        priority: Int,
+        color: String?,
+        parentId: Long?,
+        regexEnabled: Boolean = true,
+        isVisible: Boolean = true,
+        inStats: Boolean = true
+    ): Long {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty() && cleanName.length <= 200) { "Category name must be between 1 and 200 characters" }
+        var resolvedColor = color?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
+        if (resolvedColor != null) {
+            require(AppRulesEngine.isValidHexColor(resolvedColor)) { "Choose a valid hex color" }
+        }
+        if (parentId != null) {
+            require(cleanName != AppRulesEngine.FALLBACK_CATEGORY) {
+                "${AppRulesEngine.FALLBACK_CATEGORY} cannot be a subcategory"
+            }
+            val parent = readableDatabase.rawQuery(
+                "SELECT $COLUMN_CAT_PARENT_ID, $COLUMN_CAT_COLOR FROM $TABLE_CATEGORIES WHERE $COLUMN_ID = ?",
+                arrayOf(parentId.toString())
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) null
+                else (if (cursor.isNull(0)) null else cursor.getLong(0)) to (if (cursor.isNull(1)) null else cursor.getString(1))
+            } ?: error("Parent category no longer exists")
+            require(parent.first == null) { "Subcategories cannot have their own subcategories" }
+            if (resolvedColor == null) {
+                resolvedColor = parent.second
+            }
+        }
+        val finalPriority = if (parentId == null && cleanName == AppRulesEngine.FALLBACK_CATEGORY) 0 else priority
+        val values = ContentValues().apply {
+            put(COLUMN_CAT_NAME, cleanName)
+            put(COLUMN_CAT_PRIORITY, finalPriority)
+            if (resolvedColor != null) put(COLUMN_CAT_COLOR, resolvedColor) else putNull(COLUMN_CAT_COLOR)
+            put(COLUMN_CAT_REGEX_ENABLED, if (regexEnabled) 1 else 0)
+            put(COLUMN_CAT_IS_VISIBLE, if (isVisible) 1 else 0)
+            put(COLUMN_CAT_IN_STATS, if (inStats) 1 else 0)
+            if (parentId != null) put(COLUMN_CAT_PARENT_ID, parentId) else putNull(COLUMN_CAT_PARENT_ID)
+        }
+        return try {
+            val id = writableDatabase.insertOrThrow(TABLE_CATEGORIES, null, values)
+            if (id < 0L) error("Could not create category")
+            id
+        } catch (_: SQLiteConstraintException) {
+            throw IllegalArgumentException("A category with this name already exists here")
+        }
+    }
+
+    fun updateCategory(
+        id: Long,
+        name: String,
+        priority: Int,
+        color: String?,
+        regexEnabled: Boolean,
+        isVisible: Boolean,
+        inStats: Boolean
+    ) {
+        val current = readableDatabase.rawQuery(
+            "SELECT $COLUMN_CAT_NAME, $COLUMN_CAT_PARENT_ID FROM $TABLE_CATEGORIES WHERE $COLUMN_ID = ?",
+            arrayOf(id.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) to (if (cursor.isNull(1)) null else cursor.getLong(1)) else null
+        } ?: error("Category no longer exists")
+
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty() && cleanName.length <= 200) { "Category name must be between 1 and 200 characters" }
+        if (current.second != null) {
+            require(cleanName != AppRulesEngine.FALLBACK_CATEGORY) {
+                "${AppRulesEngine.FALLBACK_CATEGORY} cannot be a subcategory"
+            }
+        }
+        val isMisc = current.first == AppRulesEngine.FALLBACK_CATEGORY && current.second == null
+        val finalName = if (isMisc) AppRulesEngine.FALLBACK_CATEGORY else cleanName
+        val finalPriority = if (isMisc) 0 else priority
+        val cleanColor = color?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
+        if (cleanColor != null) {
+            require(AppRulesEngine.isValidHexColor(cleanColor)) { "Choose a valid hex color" }
+        }
+        val values = ContentValues().apply {
+            put(COLUMN_CAT_NAME, finalName)
+            put(COLUMN_CAT_PRIORITY, finalPriority)
+            if (cleanColor != null) put(COLUMN_CAT_COLOR, cleanColor) else putNull(COLUMN_CAT_COLOR)
+            put(COLUMN_CAT_REGEX_ENABLED, if (regexEnabled) 1 else 0)
+            put(COLUMN_CAT_IS_VISIBLE, if (isVisible) 1 else 0)
+            put(COLUMN_CAT_IN_STATS, if (inStats) 1 else 0)
+        }
+        try {
+            writableDatabase.update(TABLE_CATEGORIES, values, "$COLUMN_ID = ?", arrayOf(id.toString()))
+        } catch (_: SQLiteConstraintException) {
+            throw IllegalArgumentException("A category with this name already exists here")
+        }
+    }
+
+    fun deleteCategory(id: Long, cascade: Boolean) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val current = db.rawQuery(
+                "SELECT $COLUMN_CAT_NAME, $COLUMN_CAT_PARENT_ID FROM $TABLE_CATEGORIES WHERE $COLUMN_ID = ?",
+                arrayOf(id.toString())
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) to (if (cursor.isNull(1)) null else cursor.getLong(1)) else null
+            } ?: return
+
+            require(!(current.first == AppRulesEngine.FALLBACK_CATEGORY && current.second == null)) {
+                "The Miscellaneous category cannot be deleted."
+            }
+
+            val removed = mutableListOf<Long>()
+            db.rawQuery(
+                "SELECT $COLUMN_ID FROM $TABLE_CATEGORIES WHERE $COLUMN_CAT_PARENT_ID = ?",
+                arrayOf(id.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) removed.add(cursor.getLong(0))
+            }
+            removed.add(id)
+
+            val heir = current.second ?: db.rawQuery(
+                "SELECT $COLUMN_ID FROM $TABLE_CATEGORIES WHERE $COLUMN_CAT_NAME = ? AND $COLUMN_CAT_PARENT_ID IS NULL LIMIT 1",
+                arrayOf(AppRulesEngine.FALLBACK_CATEGORY)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else null
+            }
+
+            for (removedId in removed) {
+                if (cascade || heir == null) {
+                    db.delete(TABLE_REGEX, "$COLUMN_REG_CAT_ID = ?", arrayOf(removedId.toString()))
+                } else {
+                    val cv = ContentValues().apply { put(COLUMN_REG_CAT_ID, heir) }
+                    db.update(TABLE_REGEX, cv, "$COLUMN_REG_CAT_ID = ?", arrayOf(removedId.toString()))
+                }
+                db.delete(TABLE_CATEGORIES, "$COLUMN_ID = ?", arrayOf(removedId.toString()))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getCategoryRegexes(): List<CategoryRegexRow> {
+        val list = mutableListOf<CategoryRegexRow>()
+        readableDatabase.rawQuery(
+            "SELECT $COLUMN_ID, $COLUMN_REG_CAT_ID, $COLUMN_REG_PATTERN FROM $TABLE_REGEX ORDER BY $COLUMN_ID ASC",
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                list.add(CategoryRegexRow(cursor.getLong(0), cursor.getLong(1), cursor.getString(2)))
+            }
+        }
+        return list
+    }
+
+    fun insertCategoryRegex(categoryId: Long, pattern: String): Long {
+        AppRulesEngine.validatePattern(pattern)
+        val exists = readableDatabase.rawQuery(
+            "SELECT 1 FROM $TABLE_CATEGORIES WHERE $COLUMN_ID = ? LIMIT 1",
+            arrayOf(categoryId.toString())
+        ).use { it.moveToFirst() }
+        require(exists) { "Category with id $categoryId does not exist" }
+        val values = ContentValues().apply {
+            put(COLUMN_REG_CAT_ID, categoryId)
+            put(COLUMN_REG_PATTERN, pattern)
+        }
+        return writableDatabase.insertOrThrow(TABLE_REGEX, null, values)
+    }
+
+    fun updateCategoryRegex(id: Long, categoryId: Long, pattern: String) {
+        AppRulesEngine.validatePattern(pattern)
+        val current = readableDatabase.rawQuery(
+            """SELECT r.$COLUMN_REG_CAT_ID, r.$COLUMN_REG_PATTERN, c.$COLUMN_CAT_NAME, c.$COLUMN_CAT_PARENT_ID
+               FROM $TABLE_REGEX r
+               LEFT JOIN $TABLE_CATEGORIES c ON c.$COLUMN_ID = r.$COLUMN_REG_CAT_ID
+               WHERE r.$COLUMN_ID = ?""",
+            arrayOf(id.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                val curPat = cursor.getString(1)
+                val catName = if (cursor.isNull(2)) null else cursor.getString(2)
+                val parentId = if (cursor.isNull(3)) null else cursor.getLong(3)
+                Triple(curPat, catName, parentId)
+            } else null
+        } ?: error("Regex pattern with id $id does not exist")
+
+        require(!(current.second == AppRulesEngine.FALLBACK_CATEGORY && current.third == null && current.first == ".*")) {
+            "The catch-all pattern (.*) for Miscellaneous cannot be edited."
+        }
+        val targetExists = readableDatabase.rawQuery(
+            "SELECT 1 FROM $TABLE_CATEGORIES WHERE $COLUMN_ID = ? LIMIT 1",
+            arrayOf(categoryId.toString())
+        ).use { it.moveToFirst() }
+        require(targetExists) { "Category with id $categoryId does not exist" }
+
+        val values = ContentValues().apply {
+            put(COLUMN_REG_CAT_ID, categoryId)
+            put(COLUMN_REG_PATTERN, pattern)
+        }
+        writableDatabase.update(TABLE_REGEX, values, "$COLUMN_ID = ?", arrayOf(id.toString()))
+    }
+
+    fun deleteCategoryRegex(id: Long) {
+        val current = readableDatabase.rawQuery(
+            """SELECT r.$COLUMN_REG_PATTERN, c.$COLUMN_CAT_NAME, c.$COLUMN_CAT_PARENT_ID
+               FROM $TABLE_REGEX r
+               LEFT JOIN $TABLE_CATEGORIES c ON c.$COLUMN_ID = r.$COLUMN_REG_CAT_ID
+               WHERE r.$COLUMN_ID = ?""",
+            arrayOf(id.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                Triple(
+                    cursor.getString(0),
+                    if (cursor.isNull(1)) null else cursor.getString(1),
+                    if (cursor.isNull(2)) null else cursor.getLong(2)
+                )
+            } else null
+        }
+        if (current != null) {
+            require(!(current.second == AppRulesEngine.FALLBACK_CATEGORY && current.third == null && current.first == ".*")) {
+                "The catch-all pattern (.*) for Miscellaneous cannot be deleted."
+            }
+        }
+        writableDatabase.delete(TABLE_REGEX, "$COLUMN_ID = ?", arrayOf(id.toString()))
+    }
+
+    fun getAppGroups(): List<AppGroupRow> {
+        val list = mutableListOf<AppGroupRow>()
+        readableDatabase.rawQuery(
+            "SELECT $COLUMN_ID, $COLUMN_GROUP_NAME, $COLUMN_PATTERN FROM $TABLE_APP_GROUPS ORDER BY $COLUMN_ID DESC",
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                list.add(AppGroupRow(cursor.getLong(0), cursor.getString(1), cursor.getString(2)))
+            }
+        }
+        return list
+    }
+
+    fun insertAppGroup(name: String, pattern: String): Long {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty() && cleanName.length <= 200) { "Group name cannot be empty" }
+        AppRulesEngine.validatePattern(pattern)
+        val values = ContentValues().apply {
+            put(COLUMN_GROUP_NAME, cleanName)
+            put(COLUMN_PATTERN, pattern)
+        }
+        return try {
+            writableDatabase.insertOrThrow(TABLE_APP_GROUPS, null, values)
+        } catch (_: SQLiteConstraintException) {
+            throw IllegalArgumentException("An app group with this pattern already exists")
+        }
+    }
+
+    fun updateAppGroup(id: Long, name: String, pattern: String) {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty() && cleanName.length <= 200) { "Group name cannot be empty" }
+        AppRulesEngine.validatePattern(pattern)
+        val values = ContentValues().apply {
+            put(COLUMN_GROUP_NAME, cleanName)
+            put(COLUMN_PATTERN, pattern)
+        }
+        val updated = try {
+            writableDatabase.update(TABLE_APP_GROUPS, values, "$COLUMN_ID = ?", arrayOf(id.toString()))
+        } catch (_: SQLiteConstraintException) {
+            throw IllegalArgumentException("An app group with this pattern already exists")
+        }
+        require(updated > 0) { "App group $id does not exist" }
+    }
+
+    fun deleteAppGroup(id: Long) {
+        writableDatabase.delete(TABLE_APP_GROUPS, "$COLUMN_ID = ?", arrayOf(id.toString()))
+    }
+
+    fun exportRulesPayload(
+        settings: AppRulesEngine.SyncedSettings?,
+        manualRules: List<AppRulesEngine.SyncedManualRule>
+    ): AppRulesEngine.RulesPayload {
+        val cats = getCategories()
+        val topById = cats.filter { it.parentId == null }.associateBy { it.id }
+        val metaById = mutableMapOf<Long, Pair<String, String?>>()
+        val syncedCats = mutableListOf<AppRulesEngine.SyncedCategory>()
+        for (cat in cats) {
+            val parentName = cat.parentId?.let { pid -> topById[pid]?.name }
+            if (cat.parentId != null && parentName == null) continue
+            metaById[cat.id] = cat.name to parentName
+            syncedCats.add(
+                AppRulesEngine.SyncedCategory(
+                    name = cat.name,
+                    parentName = parentName,
+                    color = cat.color,
+                    priority = cat.priority,
+                    regexEnabled = cat.regexEnabled,
+                    isVisible = cat.isVisible,
+                    inStats = cat.inStats
+                )
+            )
+        }
+        val syncedRules = getCategoryRegexes().mapNotNull { rule ->
+            val (catName, parentName) = metaById[rule.categoryId] ?: return@mapNotNull null
+            AppRulesEngine.SyncedCategoryRule(
+                categoryName = catName,
+                parentName = parentName,
+                regex = rule.pattern
+            )
+        }
+        val syncedGroups = getAppGroups().asReversed().map { group ->
+            AppRulesEngine.SyncedAppGroup(name = group.name, regex = group.pattern)
+        }
+        val syncedSkipped = getSkippedApps().map { it.pattern }
+        return AppRulesEngine.normalize(
+            AppRulesEngine.RulesPayload(
+                categories = syncedCats,
+                categoryRules = syncedRules,
+                manualRules = manualRules,
+                appGroups = syncedGroups,
+                skippedApps = syncedSkipped,
+                settings = settings
+            )
+        )
+    }
+
+    fun applyRulesPayload(rawPayload: AppRulesEngine.RulesPayload) {
+        val payload = AppRulesEngine.normalize(rawPayload)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (payload.categories.isNotEmpty()) {
+                val existingCats = getCategories()
+                val topNameById = existingCats.filter { it.parentId == null }.associate { it.id to it.name }
+                val targetKeys = payload.categories.mapTo(HashSet()) { it.parentName to it.name }
+
+                for (cat in existingCats) {
+                    val parentName = cat.parentId?.let { topNameById[it] }
+                    val keep = !(cat.parentId != null && parentName == null) &&
+                        (parentName to cat.name) in targetKeys
+                    val isMisc = cat.parentId == null && cat.name == AppRulesEngine.FALLBACK_CATEGORY
+                    if (!keep && !isMisc) {
+                        db.delete(TABLE_CATEGORIES, "$COLUMN_ID = ?", arrayOf(cat.id.toString()))
+                    }
+                }
+
+                val remaining = mutableMapOf<Pair<Long?, String>, Long>()
+                db.rawQuery("SELECT $COLUMN_ID, $COLUMN_CAT_NAME, $COLUMN_CAT_PARENT_ID FROM $TABLE_CATEGORIES", null).use { c ->
+                    while (c.moveToNext()) {
+                        val pid = if (c.isNull(2)) null else c.getLong(2)
+                        remaining[pid to c.getString(1)] = c.getLong(0)
+                    }
+                }
+
+                val resolvedIds = mutableMapOf<Pair<String?, String>, Long>()
+                for (cat in payload.categories.filter { it.parentName == null }) {
+                    val priority = if (cat.name == AppRulesEngine.FALLBACK_CATEGORY) 0 else cat.priority
+                    val cv = ContentValues().apply {
+                        put(COLUMN_CAT_NAME, cat.name)
+                        put(COLUMN_CAT_PRIORITY, priority)
+                        if (cat.color != null) put(COLUMN_CAT_COLOR, cat.color) else putNull(COLUMN_CAT_COLOR)
+                        put(COLUMN_CAT_REGEX_ENABLED, if (cat.regexEnabled) 1 else 0)
+                        put(COLUMN_CAT_IS_VISIBLE, if (cat.isVisible) 1 else 0)
+                        put(COLUMN_CAT_IN_STATS, if (cat.inStats) 1 else 0)
+                        putNull(COLUMN_CAT_PARENT_ID)
+                    }
+                    val existingId = remaining[null to cat.name]
+                    val id = if (existingId != null) {
+                        db.update(TABLE_CATEGORIES, cv, "$COLUMN_ID = ?", arrayOf(existingId.toString()))
+                        existingId
+                    } else {
+                        db.insertOrThrow(TABLE_CATEGORIES, null, cv).also {
+                            remaining[null to cat.name] = it
+                        }
+                    }
+                    resolvedIds[null to cat.name] = id
+                }
+
+                for (cat in payload.categories.filter { it.parentName != null }) {
+                    val parentName = cat.parentName ?: continue
+                    val parentId = resolvedIds[null to parentName] ?: continue
+                    val cv = ContentValues().apply {
+                        put(COLUMN_CAT_NAME, cat.name)
+                        put(COLUMN_CAT_PRIORITY, cat.priority)
+                        if (cat.color != null) put(COLUMN_CAT_COLOR, cat.color) else putNull(COLUMN_CAT_COLOR)
+                        put(COLUMN_CAT_REGEX_ENABLED, if (cat.regexEnabled) 1 else 0)
+                        put(COLUMN_CAT_IS_VISIBLE, if (cat.isVisible) 1 else 0)
+                        put(COLUMN_CAT_IN_STATS, if (cat.inStats) 1 else 0)
+                        put(COLUMN_CAT_PARENT_ID, parentId)
+                    }
+                    val existingId = remaining[parentId to cat.name]
+                    val id = if (existingId != null) {
+                        db.update(TABLE_CATEGORIES, cv, "$COLUMN_ID = ?", arrayOf(existingId.toString()))
+                        existingId
+                    } else {
+                        db.insertOrThrow(TABLE_CATEGORIES, null, cv)
+                    }
+                    resolvedIds[cat.parentName to cat.name] = id
+                }
+
+                db.delete(TABLE_REGEX, null, null)
+                val insertRule = db.compileStatement(
+                    "INSERT INTO $TABLE_REGEX ($COLUMN_REG_CAT_ID, $COLUMN_REG_PATTERN) VALUES (?, ?)"
+                )
+                try {
+                    for (rule in payload.categoryRules) {
+                        val catId = resolvedIds[rule.parentName to rule.categoryName] ?: continue
+                        insertRule.clearBindings()
+                        insertRule.bindLong(1, catId)
+                        insertRule.bindString(2, rule.regex)
+                        insertRule.executeInsert()
+                    }
+                } finally {
+                    insertRule.close()
+                }
+                ensureMiscellaneousCategory(db)
+            }
+
+            db.delete(TABLE_APP_GROUPS, null, null)
+            for (group in payload.appGroups) {
+                val cv = ContentValues().apply {
+                    put(COLUMN_GROUP_NAME, group.name)
+                    put(COLUMN_PATTERN, group.regex)
+                }
+                db.insertWithOnConflict(TABLE_APP_GROUPS, null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+
+            db.delete(TABLE_SKIPPED_APPS, null, null)
+            for (pattern in payload.skippedApps) {
+                val cv = ContentValues().apply { put(COLUMN_PATTERN, pattern) }
+                db.insertWithOnConflict(TABLE_SKIPPED_APPS, null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun resetRulesToDefaults() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(TABLE_SKIPPED_APPS, null, null)
+            db.delete(TABLE_APP_GROUPS, null, null)
+            db.delete(TABLE_REGEX, null, null)
+            db.delete(TABLE_CATEGORIES, null, null)
+            insertDefaultCategories(db)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
 }
 
 data class RemoteDeviceRow(
@@ -778,8 +1406,8 @@ data class RemoteDeviceRow(
     val lastSyncId: Long,
     val inCal: Boolean,
     val inStats: Boolean,
-    val hasLocalLogs: Boolean,
-    val role: String = SyncManager.LOGGER = false
+    val hasLocalLogs: Boolean = false,
+    val role: String = SyncManager.LOGGER
 )
 
 data class RemoteLogRow(
@@ -803,3 +1431,26 @@ data class LogEntry(
 )
 
 data class SkippedAppRow(val id: Long, val pattern: String)
+
+data class CategoryRow(
+    val id: Long,
+    val name: String,
+    val priority: Int,
+    val color: String?,
+    val regexEnabled: Boolean,
+    val isVisible: Boolean,
+    val inStats: Boolean,
+    val parentId: Long?
+)
+
+data class CategoryRegexRow(
+    val id: Long,
+    val categoryId: Long,
+    val pattern: String
+)
+
+data class AppGroupRow(
+    val id: Long,
+    val name: String,
+    val pattern: String
+)

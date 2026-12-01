@@ -114,15 +114,8 @@ class UsageLogImporter(private val context: Context) {
     }
 
     private fun isSkipped(metadata: RichLogMetadata): Boolean {
-        val target = listOfNotNull(metadata.packageName, metadata.appLabel).joinToString(" ")
         return dbHelper.getSkippedApps().any { row ->
-            val pattern = row.pattern.trim()
-            pattern.isNotEmpty() && (
-                target.contains(pattern, ignoreCase = true) ||
-                    runCatching {
-                        Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(target)
-                    }.getOrDefault(false)
-                )
+            AppRulesEngine.matchesSkipped(row.pattern, metadata.packageName, metadata.appLabel)
         }
     }
 

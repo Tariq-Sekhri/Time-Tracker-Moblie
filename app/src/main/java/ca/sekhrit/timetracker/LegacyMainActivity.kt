@@ -525,7 +525,19 @@ class LegacyMainActivity : AppCompatActivity() {
     private fun LinearLayout.addTimeblockField(labelText:String,key:String,default:Int) {
         val row=LinearLayout(this@LegacyMainActivity).apply { gravity=Gravity.CENTER_VERTICAL; setPadding(0,dp(7),0,0) }
         row.addView(label(labelText,14f),LinearLayout.LayoutParams(0,-2,1f))
-        row.addView(EditText(this@LegacyMainActivity).apply { inputType=InputType.TYPE_CLASS_NUMBER; setText(getSharedPreferences("TimeTrackerPrefs",MODE_PRIVATE).getInt(key,default).toString()); setTextColor(Color.WHITE); textSize=14f; setSelectAllOnFocus(false); setOnFocusChangeListener { _,focused -> if(!focused) text.toString().toIntOrNull()?.takeIf { it>=0 }?.let { getSharedPreferences("TimeTrackerPrefs",MODE_PRIVATE).edit().putInt(key,it).apply() } } },LinearLayout.LayoutParams(dp(76),dp(44)))
+        row.addView(EditText(this@LegacyMainActivity).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(getSharedPreferences("TimeTrackerPrefs", MODE_PRIVATE).getInt(key, default).toString())
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setSelectAllOnFocus(false)
+            val minimum = if (key == "min_log_duration" || key == "min_timeblock_duration") 1 else 0
+            setOnFocusChangeListener { _, focused ->
+                if (!focused) text.toString().toIntOrNull()?.takeIf { it in minimum..86_400 }?.let {
+                    saveGroupingSetting(key, it, default)
+                }
+            }
+        }, LinearLayout.LayoutParams(dp(76), dp(44)))
         addView(row)
     }
     private fun action(text:String,onClick:()->Unit)=button(text).apply { gravity=Gravity.START or Gravity.CENTER_VERTICAL; setOnClickListener { onClick() } }
@@ -638,7 +650,23 @@ class LegacyMainActivity : AppCompatActivity() {
     }
     private fun useBarUsageChart() = getSharedPreferences("TimeTrackerPrefs",MODE_PRIVATE).getBoolean("use_bar_usage_chart",false)
     private fun dayStartHour() = getSharedPreferences("TimeTrackerPrefs", MODE_PRIVATE).getInt("day_start_hour", 6).coerceIn(0,23)
-    private fun saveDayStartHour(value: String) { value.toIntOrNull()?.takeIf { it in 0..23 }?.let { getSharedPreferences("TimeTrackerPrefs", MODE_PRIVATE).edit().putInt("day_start_hour",it).apply() } ?: Toast.makeText(this,"Start hour must be from 0 to 23",Toast.LENGTH_SHORT).show() }
+    private fun saveDayStartHour(value: String) {
+        val hour = value.toIntOrNull()
+        if (hour == null || hour !in 0..23) {
+            Toast.makeText(this, "Start hour must be from 0 to 23", Toast.LENGTH_SHORT).show()
+            return
+        }
+        saveGroupingSetting("day_start_hour", hour, 6)
+    }
+    private fun saveGroupingSetting(key: String, value: Int, default: Int) {
+        val preferences = getSharedPreferences("TimeTrackerPrefs", MODE_PRIVATE)
+        AppRulesStore.editLocal(this, changed = { it }) {
+            if (preferences.getInt(key, default) == value) false else {
+                check(preferences.edit().putInt(key, value).commit()) { "Could not save settings" }
+                true
+            }
+        }
+    }
     private fun usageRangeStartMs(period: String): Long {
         if (period == "Custom") return customRangeStartMs ?: db.getAllLogs().minOfOrNull { it.startTimestamp } ?: System.currentTimeMillis()
         val now=Calendar.getInstance(); val start=Calendar.getInstance().apply { timeInMillis=now.timeInMillis; set(Calendar.HOUR_OF_DAY,dayStartHour()); set(Calendar.MINUTE,0); set(Calendar.SECOND,0); set(Calendar.MILLISECOND,0) }

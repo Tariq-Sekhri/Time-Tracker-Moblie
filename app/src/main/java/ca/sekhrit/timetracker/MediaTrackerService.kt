@@ -223,13 +223,8 @@ class MediaTrackerService : NotificationListenerService() {
     }
 
     private fun isSkipped(packageName: String, formattedLabel: String): Boolean {
-        val target = "$packageName $formattedLabel"
         return dbHelper.getSkippedApps().any { row ->
-            val pattern = row.pattern.trim()
-            pattern.isNotEmpty() && (
-                target.contains(pattern, ignoreCase = true) ||
-                runCatching { Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(target) }.getOrDefault(false)
-            )
+            AppRulesEngine.matchesSkipped(row.pattern, packageName, formattedLabel)
         }
     }
 

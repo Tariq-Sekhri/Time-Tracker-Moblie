@@ -99,8 +99,7 @@ class UsageTrackerService : Service() {
 
     private fun begin(entry: RichLogMetadata, startedAt: Long) {
         if (MediaUsagePriority.activeStart(entry.packageName) != null) return
-        val target = "${entry.packageName} ${entry.appLabel}"
-        if (db.getSkippedApps().any { row -> row.pattern.isNotBlank() && (target.contains(row.pattern, true) || runCatching { Regex(row.pattern, RegexOption.IGNORE_CASE).containsMatchIn(target) }.getOrDefault(false)) }) return
+        if (db.getSkippedApps().any { row -> AppRulesEngine.matchesSkipped(row.pattern, entry.packageName, entry.appLabel) }) return
         activeLogId = RunningLogs.begin { db.insertLog(entry, startedAt, categories.resolveCategory(entry.packageName, entry.appLabel)) }
         activeStartMs = startedAt
     }

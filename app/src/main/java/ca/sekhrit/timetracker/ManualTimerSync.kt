@@ -38,6 +38,7 @@ object ManualTimerSync {
         .followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS)
         .pingInterval(30, TimeUnit.SECONDS)
+        .addInterceptor(ReadOnlySyncGuard.interceptor { appContext?.let { SyncManager.isReadOnly(it) } == true })
         .build()
     private val main = Handler(Looper.getMainLooper())
     private val listeners = mutableSetOf<() -> Unit>()
@@ -48,7 +49,7 @@ object ManualTimerSync {
     var status = Status.NOT_READY; private set
 
     @Volatile private var socket: WebSocket? = null
-    private var socketConnection: Pair<String, String>? = null
+    private var socketConnection: SyncManager.ActiveConnection? = null
     private var wanted = false
     private var appContext: Context? = null
     private val reconnect = Runnable { if (wanted) openSocket() }
@@ -81,21 +82,31 @@ object ManualTimerSync {
         remoteTimer = null
     }
 
-    private fun connection(): Pair<String, String>? =
-        appContext?.let { SyncManager(it).activeConnection() }
+    private fun connection(): SyncManager.ActiveConnection? =
+        appContext?.let { SyncManager(it).activeConnectionDetails() }
+
+    private fun authorizedRequest(url: String, conn: SyncManager.ActiveConnection): Request.Builder {
+        val builder = Request.Builder().url(url).header("Authorization", "Bearer ${conn.token}")
+        if (conn.uuid.isNotBlank()) builder.header("X-Device-UUID", conn.uuid)
+        return builder
+    }
 
     private fun setStatus(next: Status) = update { status = next }
 
     private fun openSocket() {
-        val (base, token) = connection() ?: return setStatus(Status.NOT_READY)
+        val conn = connection() ?: return setStatus(Status.NOT_READY)
         setStatus(Status.CONNECTING)
-        val request = Request.Builder().url("$base/v1/ws").header("Authorization", "Bearer $token").build()
-        socketConnection = base to token
+        val request = authorizedRequest("${conn.baseUrl}/v1/ws", conn).build()
+        socketConnection = conn
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 setStatus(Status.CONNECTED)
                 refreshProjects()
-                pushPending()
+                if (appContext?.let { SyncManager.isReadOnly(it) } == true) {
+                    pullRemoteEntriesAsync()
+                } else {
+                    pushPending()
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -108,6 +119,7 @@ object ManualTimerSync {
                         remoteTimer = if (recorded) null else event.timer
                     }
                     "projects" -> refreshProjects()
+                    "entry" -> if (appContext?.let { SyncManager.isReadOnly(it) } == true) pullRemoteEntriesAsync()
                 }
             }
 
@@ -130,8 +142,8 @@ object ManualTimerSync {
     }
 
     private fun refreshProjects() {
-        val (base, token) = connection() ?: return
-        val request = Request.Builder().url("$base/v1/manual/projects").header("Authorization", "Bearer $token").get().build()
+        val conn = connection() ?: return
+        val request = authorizedRequest("${conn.baseUrl}/v1/manual/projects", conn).get().build()
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {}
             override fun onResponse(call: Call, response: Response) {
@@ -161,12 +173,11 @@ object ManualTimerSync {
             runCatching { ManualTimerStore.save(context, body) }
                 .fold({ update { onSaved() } }, { main.post { onError(it.message ?: "Could not save timer") } })
         }
-        val connection = connection()
-        if (ManualTimerStore.running(context) != null || status != Status.CONNECTED || connection == null) {
+        val conn = connection()
+        if (SyncManager.isReadOnly(context) || ManualTimerStore.running(context) != null || status != Status.CONNECTED || conn == null) {
             localSave(); return
         }
-        val (base, token) = connection
-        val request = Request.Builder().url("$base/v1/manual/timer").header("Authorization", "Bearer $token")
+        val request = authorizedRequest("${conn.baseUrl}/v1/manual/timer", conn)
             .put(gson.toJson(body).toRequestBody(json)).build()
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) { localSave() }
@@ -191,9 +202,10 @@ object ManualTimerSync {
         if (!validDetails(title, projectName)) return onError("Use a title up to 200 characters and a project up to 203 characters")
         val current = timer ?: return
         val context = appContext ?: return onError("Timer storage is not ready")
+        val readOnly = SyncManager.isReadOnly(context)
         val recordLocal = {
             runCatching { ManualTimerStore.finish(context, current, title, projectName) }
-                .fold({ update { if (remoteTimer?.session_id == current.session_id) remoteTimer = null; onRecorded(); pushPending() } },
+                .fold({ update { if (remoteTimer?.session_id == current.session_id) remoteTimer = null; onRecorded(); if (!readOnly) pushPending() } },
                     { main.post { onError(it.message ?: "Could not record timer") } })
         }
         recordLocal()
@@ -204,7 +216,14 @@ object ManualTimerSync {
 
     fun pushPending() {
         val context = appContext ?: return
-        val (base, token) = connection() ?: return
-        Thread { runCatching { ManualTimerStore.sync(context, client, base, token) }; update {} }.start()
+        if (SyncManager.isReadOnly(context)) return
+        val conn = connection() ?: return
+        Thread { runCatching { ManualTimerStore.sync(context, client, conn.baseUrl, conn.token, readOnly = false, deviceUuid = conn.uuid) }; update {} }.start()
+    }
+
+    private fun pullRemoteEntriesAsync() {
+        val context = appContext ?: return
+        val conn = connection() ?: return
+        Thread { runCatching { ManualTimerStore.pullFromServer(context, client, conn.baseUrl, conn.token, conn.uuid) }; update {} }.start()
     }
 }

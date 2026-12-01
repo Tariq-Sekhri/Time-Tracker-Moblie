@@ -72,12 +72,21 @@ object RemoteLogSync {
         )
     }
 
+    /** Thrown when a server returns rows at or below the requested cursor, i.e. it ignored `?after=`. */
+    class CursorIgnoredException : IOException("Server ignored the incremental download cursor")
+
+    /** How long to stop re-fetching from a server that ignores `?after=` before probing it again. */
+    const val LEGACY_FULL_DOWNLOAD_BACKOFF_MS = 6L * 60L * 60L * 1000L
+
+    fun legacyFetchBackedOff(backoffUntilMs: Long, nowMs: Long): Boolean = backoffUntilMs > nowMs
+
     fun parseBackendLogStream(
         reader: JsonReader,
         gson: Gson,
         allowedDeviceUuids: Set<String>,
         minExclusiveIdByDevice: Map<String, Long>,
         batchSize: Int = 1000,
+        abortWhenCursorIgnored: Boolean = false,
         onBatch: (List<RemoteLogRow>) -> Unit
     ): Pair<Int, Map<String, Long>> {
         if (reader.peek() != JsonToken.BEGIN_ARRAY) {
@@ -90,6 +99,10 @@ object RemoteLogSync {
         while (reader.hasNext()) {
             val item = gson.fromJson<SyncManager.BackendLog>(reader, SyncManager.BackendLog::class.java)
                 ?: continue
+            if (abortWhenCursorIgnored) {
+                val cursor = minExclusiveIdByDevice[item.device_uuid]
+                if (cursor != null && cursor > 0L && item.id <= cursor) throw CursorIgnoredException()
+            }
             val row = toRemoteLogRow(item, allowedDeviceUuids, minExclusiveIdByDevice) ?: continue
             batch.add(row)
             count++

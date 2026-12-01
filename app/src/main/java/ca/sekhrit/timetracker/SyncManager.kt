@@ -16,14 +16,22 @@ import kotlin.math.max
 class SyncManager(private val context: Context) {
     private val prefs = context.getSharedPreferences("TimeTrackerPrefs", Context.MODE_PRIVATE)
     private val dbHelper = DatabaseHelper(context)
-    private val client get() = sharedClient
+    private val client: OkHttpClient by lazy {
+        sharedClient.newBuilder()
+            .addInterceptor(ReadOnlySyncGuard.interceptor { isReadOnly() })
+            .build()
+    }
     private val gson = Gson()
+
+    fun isReadOnly(): Boolean = isReadOnly(context)
 
     fun hasServerIp(): Boolean = !getServerIp().isNullOrBlank()
 
     fun getServerIp(): String? = prefs.getString(PREF_SERVER_IP, null)
 
     fun deviceRole(): String = if (isConsumer(context)) CONSUMER else LOGGER
+    fun syncLevel(): String = AppRulesStore.syncLevel(context)
+    fun setSyncLevel(level: String): String = AppRulesStore.setSyncLevel(context, level)
     fun getDeviceUuid(): String? = prefs.getString(PREF_DEVICE_UUID, null)
 
     fun isRegistered(): Boolean =
@@ -37,6 +45,8 @@ class SyncManager(private val context: Context) {
 
     fun deviceToken(): String? = getDeviceToken()
 
+    data class ActiveConnection(val baseUrl: String, val token: String, val uuid: String)
+
     private data class Connection(val address: String, val token: String, val uuid: String)
     private fun connection(): Connection? = synchronized(connectionLock) {
         val address = getServerIp() ?: return@synchronized null
@@ -45,12 +55,21 @@ class SyncManager(private val context: Context) {
         Connection(address, token, uuid)
     }
 
-    fun activeConnection(): Pair<String, String>? = synchronized(connectionLock) {
-        if (!isActive()) return@synchronized null
-        connection()?.let { baseUrl(it.address) to it.token }
+    private class ConnectionChangedException : IOException("Sync server connection changed")
+
+    private fun <T> updateFromServer(expected: Connection, action: () -> T): T = synchronized(connectionLock) {
+        if (connection() != expected) throw ConnectionChangedException()
+        synchronized(remoteDbLock, action)
     }
 
-    fun unlockServer() {
+    fun activeConnection(): Pair<String, String>? = activeConnectionDetails()?.let { it.baseUrl to it.token }
+
+    fun activeConnectionDetails(): ActiveConnection? = synchronized(connectionLock) {
+        if (!isActive()) return@synchronized null
+        connection()?.let { ActiveConnection(baseUrl(it.address), it.token, it.uuid) }
+    }
+
+    fun unlockServer() = synchronized(connectionLock) {
         prefs.edit()
             .remove(PREF_SERVER_IP)
             .remove(PREF_SERVER_ID)
@@ -63,8 +82,16 @@ class SyncManager(private val context: Context) {
             .remove(PREF_NEXT_AUTO_PUSH_AT_MS)
             .remove(PREF_LOCAL_IN_CAL)
             .remove(PREF_LOCAL_IN_STATS)
+            .remove(PREF_LEGACY_BACKOFF_UNTIL_MS)
             .apply()
-        dbHelper.untrackAllRemoteDevices()
+        clearRemoteData()
+        AppRulesStore.clearConnectionState(context)
+        NotesStore.clearConnectionState(context)
+    }
+
+    /** Remote logs and cursors belong to one server; drop them when switching servers. */
+    private fun clearRemoteData() {
+        synchronized(remoteDbLock) { dbHelper.clearRemoteDevicesAndLogs() }
     }
 
     private fun saveConnection(address: String, info: ServerInfo?) {
@@ -73,7 +100,10 @@ class SyncManager(private val context: Context) {
             val oldId = prefs.getString(PREF_SERVER_ID, null)
             val sameServer = if (oldId != null && info?.id != null) oldId == info.id else oldAddress == address
             if (!sameServer) {
-                dbHelper.untrackAllRemoteDevices()
+                clearRemoteData()
+                AppRulesStore.clearConnectionState(context)
+                NotesStore.clearConnectionState(context)
+                prefs.edit().remove(PREF_LEGACY_BACKOFF_UNTIL_MS).apply()
             }
             prefs.edit().apply {
                 if (!sameServer) {
@@ -120,20 +150,10 @@ class SyncManager(private val context: Context) {
 
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string()?.trim()?.replace("\"", "")
+                val ok = response.isSuccessful
                 response.close()
-                if (response.isSuccessful && body == EXPECTED_CHECK_RESPONSE) {
-                    onComplete(runCatching {
-                        val infoRequest = Request.Builder().url("$normalized/v1/info").build()
-                        val info = client.newCall(infoRequest).execute().use { result ->
-                            when {
-                                result.code == 404 -> null
-                                result.isSuccessful -> gson.fromJson(result.body?.string(), ServerInfo::class.java)
-                                else -> throw IOException("Could not identify sync server: HTTP ${result.code}")
-                            }
-                        }
-                        saveConnection(normalized, info)
-                        normalized
-                    })
+                if (ok && body == EXPECTED_CHECK_RESPONSE) {
+                    onComplete(fetchInfoAndSaveServer(normalized))
                 } else {
                     onComplete(Result.failure(IOException("Invalid response from server: $body")))
                 }
@@ -141,19 +161,61 @@ class SyncManager(private val context: Context) {
         })
     }
 
+    private fun checkServerBlocking(ip: String): Result<String> {
+        val url = normalizeServerAddress(ip)
+            ?: return Result.failure(IOException("Enter an HTTP or HTTPS server address, optionally with a port"))
+        val normalized = url.toString().trimEnd('/')
+        return try {
+            val request = Request.Builder().url("$normalized/v1/check").build()
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string()?.trim()?.replace("\"", "")
+                if (response.isSuccessful && body == EXPECTED_CHECK_RESPONSE) {
+                    fetchInfoAndSaveServer(normalized)
+                } else {
+                    Result.failure(IOException("Invalid response from server: $body"))
+                }
+            }
+        } catch (e: IOException) {
+            Result.failure(e)
+        }
+    }
+
+    private fun fetchInfoAndSaveServer(normalized: String): Result<String> = runCatching {
+        val infoRequest = Request.Builder().url("$normalized/v1/info").build()
+        val info = client.newCall(infoRequest).execute().use { result ->
+            when {
+                result.code == 404 -> null
+                result.isSuccessful -> gson.fromJson(result.body?.string(), ServerInfo::class.java)
+                else -> throw IOException("Could not identify sync server: HTTP ${result.code}")
+            }
+        }
+        saveConnection(normalized, info)
+        normalized
+    }
+
     fun defaultDeviceName(): String = "${Build.MANUFACTURER} ${Build.MODEL}"
 
     fun register(deviceName: String = defaultDeviceName(), role: String = deviceRole(), onComplete: (Boolean, String) -> Unit) {
         val ip = getServerIp() ?: return onComplete(false, "No server configured")
-        if (role != LOGGER && role != CONSUMER) return onComplete(false, "Choose a logger or consumer device")
-        if (isRegistered()) return onComplete(false, "This device is already registered")
-        if (role == CONSUMER && !prefs.getBoolean(PREF_DEVICE_ROLES, false)) {
-            return onComplete(false, "Reconnect to an updated sync server to use a consumer device")
+        val readOnly = isReadOnly()
+        val serverRole = if (readOnly) {
+            if (prefs.getBoolean(PREF_DEVICE_ROLES, false)) CONSUMER else LOGGER
+        } else {
+            if (role != LOGGER && role != CONSUMER) return onComplete(false, "Choose a logger or consumer device")
+            if (role == CONSUMER && !prefs.getBoolean(PREF_DEVICE_ROLES, false)) {
+                return onComplete(false, "Reconnect to an updated sync server to use a consumer device")
+            }
+            role
         }
+        if (isRegistered()) return onComplete(false, "This device is already registered")
         val url = baseUrl(ip) + "/v1/register"
         val name = deviceName.trim().ifBlank { defaultDeviceName() }
-        val body = gson.toJson(RegisterPayload(name, role)).toRequestBody("application/json".toMediaType())
-        val request = Request.Builder().url(url).post(body).build()
+        val body = gson.toJson(RegisterPayload(name, serverRole)).toRequestBody("application/json".toMediaType())
+        val request = Request.Builder()
+            .url(url)
+            .post(body)
+            .tag(ReadOnlySyncGuard.AllowRegisterTag::class.java, ReadOnlySyncGuard.AllowRegisterTag)
+            .build()
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 onComplete(false, "Register failed: ${e.message}")
@@ -169,7 +231,7 @@ class SyncManager(private val context: Context) {
                 response.close()
                 val result = runCatching { gson.fromJson(responseBody, RegisterResponse::class.java) }.getOrNull()
                 if (result == null || result.uuid.isNullOrBlank() || result.token.isNullOrBlank() ||
-                    (result.role ?: LOGGER) != role) {
+                    (result.role ?: LOGGER) != serverRole) {
                     onComplete(false, "The server did not assign the requested device role")
                     return
                 }
@@ -179,7 +241,7 @@ class SyncManager(private val context: Context) {
                         return
                     }
                     prefs.edit()
-                        .putString(PREF_DEVICE_ROLE, role)
+                        .putString(PREF_DEVICE_ROLE, if (readOnly) CONSUMER else serverRole)
                         .putString(PREF_DEVICE_UUID, result.uuid)
                         .putString(PREF_DEVICE_TOKEN, result.token)
                         .putBoolean(PREF_DEVICE_ACTIVE, result.is_active)
@@ -187,12 +249,103 @@ class SyncManager(private val context: Context) {
                         .putLong(PREF_LAST_PUSHED_LOG_ID, 0L)
                         .apply()
                 }
+                if (result.is_active && readOnly) {
+                    pullReadOnlySnapshotBestEffort()
+                }
                 onComplete(
                     true,
-                    if (result.is_active) "Registered and active" else "Registered; waiting for admin approval"
+                    when {
+                        result.is_active && readOnly -> "Registered read-only and active"
+                        result.is_active -> "Registered and active"
+                        else -> "Registered; waiting for admin approval"
+                    }
                 )
             }
         })
+    }
+
+    fun connectWithToken(rawInput: String, onComplete: (Boolean, String) -> Unit) {
+        if (!isReadOnly()) return onComplete(false, "Token sign-in is only available in read-only mode")
+        val cred = try {
+            ReadOnlySyncGuard.parseCredential(rawInput)
+        } catch (e: IllegalArgumentException) {
+            return onComplete(false, e.message ?: "Invalid token")
+        }
+        Thread {
+            var serverAddress = getServerIp()?.let(::baseUrl)
+            if (serverAddress == null) {
+                val candidate = cred.serverBaseUrl
+                if (candidate.isNullOrBlank()) {
+                    onComplete(false, "Connect to a server first, or paste a credential JSON with base_url")
+                    return@Thread
+                }
+                serverAddress = checkServerBlocking(candidate).getOrElse { error ->
+                    onComplete(false, error.message ?: "Could not connect to server")
+                    return@Thread
+                }
+            }
+            val status = try {
+                client.newCall(statusRequest(serverAddress, cred.token)).execute().use { response ->
+                    when {
+                        response.code == 401 -> {
+                            onComplete(false, "Invalid token")
+                            return@Thread
+                        }
+                        !response.isSuccessful -> {
+                            onComplete(false, "Token check error: ${response.code}")
+                            return@Thread
+                        }
+                        else -> {
+                            val responseBody = response.body?.string() ?: ""
+                            runCatching { gson.fromJson(responseBody, StatusResponse::class.java) }.getOrNull()
+                        }
+                    }
+                }
+            } catch (e: IOException) {
+                onComplete(false, "Token check failed: ${e.message}")
+                return@Thread
+            }
+            if (status == null || status.uuid.isBlank()) {
+                onComplete(false, "Invalid status response")
+                return@Thread
+            }
+            if (cred.uuid != null && cred.uuid != status.uuid) {
+                onComplete(false, "Credential UUID does not match token")
+                return@Thread
+            }
+            synchronized(connectionLock) {
+                val currentAddress = getServerIp()?.let(::baseUrl)
+                if (currentAddress != serverAddress) {
+                    onComplete(false, "The server connection changed. Try again.")
+                    return@Thread
+                }
+                prefs.edit()
+                    .putString(PREF_DEVICE_UUID, status.uuid)
+                    .putString(PREF_DEVICE_TOKEN, cred.token)
+                    .putBoolean(PREF_DEVICE_ACTIVE, status.is_active)
+                    .putString(PREF_DEVICE_NAME, status.name.ifBlank { defaultDeviceName() })
+                    .putString(PREF_DEVICE_ROLE, CONSUMER)
+                    .putLong(PREF_LAST_PUSHED_LOG_ID, 0L)
+                    .putLong(PREF_LEGACY_BACKOFF_UNTIL_MS, 0L)
+                    .apply()
+            }
+            if (status.is_active) {
+                pullReadOnlySnapshotBestEffort()
+            }
+            onComplete(
+                true,
+                if (status.is_active) "Connected read-only as ${status.name}" else "Connected; waiting for admin approval"
+            )
+        }.start()
+    }
+
+    private fun pullReadOnlySnapshotBestEffort() {
+        val current = connection() ?: return
+        if (!isActive()) return
+        runCatching { syncDevicesFromServerOutcome(current) }
+        runCatching { ManualTimerStore.pullFromServer(context, client, baseUrl(current.address), current.token, current.uuid) }
+        runCatching { NotesStore.sync(context, client, baseUrl(current.address), current.token, readOnly = true, deviceUuid = current.uuid) }
+        runCatching { AppRulesStore.sync(context, dbHelper, client, baseUrl(current.address), current.token, readOnly = true, deviceUuid = current.uuid) }
     }
 
     fun checkActivation(onComplete: (Boolean, String) -> Unit) {
@@ -204,28 +357,49 @@ class SyncManager(private val context: Context) {
             }
 
             override fun onResponse(call: Call, response: Response) {
+                var activeStatus: StatusResponse? = null
+                var errorMessage: String? = null
+                var invalid = false
                 response.use {
                     when {
                         response.isSuccessful -> {
                             val status = parseAndSaveStatus(response)
                             if (status == null) {
-                                onComplete(false, "Invalid status response")
+                                errorMessage = "Invalid status response"
                             } else {
-                                onComplete(
-                                    status.is_active,
-                                    if (status.is_active) "Device is active" else "Waiting for admin approval"
-                                )
+                                activeStatus = status
                             }
                         }
                         response.code == 401 -> {
                             clearRegistration()
-                            onComplete(false, "Device registration was removed. Register again.")
+                            errorMessage = "Device registration was removed. Register again."
+                            invalid = true
                         }
-                        else -> onComplete(false, "Status check error: ${response.code}")
+                        else -> errorMessage = "Status check error: ${response.code}"
                     }
                 }
+                if (invalid || errorMessage != null) {
+                    onComplete(false, errorMessage!!)
+                    return
+                }
+                val status = activeStatus!!
+                if (status.is_active && isReadOnly()) {
+                    pullReadOnlySnapshotBestEffort()
+                }
+                onComplete(
+                    status.is_active,
+                    if (status.is_active) "Device is active" else "Waiting for admin approval"
+                )
             }
         })
+    }
+
+    fun localDeviceFilterUuid(): String? {
+        val uuid = getDeviceUuid() ?: return null
+        if (isReadOnly() && dbHelper.getRemoteDevices().any { it.uuid == uuid }) {
+            return null
+        }
+        return uuid
     }
 
     fun getLocalDeviceName(): String =
@@ -236,7 +410,7 @@ class SyncManager(private val context: Context) {
     fun isLocalInStats(): Boolean = prefs.getBoolean(PREF_LOCAL_IN_STATS, true)
 
     fun updateDeviceVisibility(uuid: String, inCal: Boolean?, inStats: Boolean?) {
-        val localUuid = getDeviceUuid()
+        val localUuid = localDeviceFilterUuid()
         if (uuid == RemoteLogSync.LOCAL_DEVICE_KEY || (localUuid != null && uuid == localUuid)) {
             val edit = prefs.edit()
             if (inCal != null) edit.putBoolean(PREF_LOCAL_IN_CAL, inCal)
@@ -253,7 +427,7 @@ class SyncManager(private val context: Context) {
         val serverUuids: Set<String>? = if (refreshFromServer && isActive()) {
             val current = connection()
             if (current != null) {
-                when (val outcome = syncDevicesFromServerOutcome(current.address, current.token)) {
+                when (val outcome = syncDevicesFromServerOutcome(current)) {
                     is DeviceSyncOutcome.Ok -> outcome.byUuid.keys
                     is DeviceSyncOutcome.AuthFailed -> throw IOException(outcome.message)
                     is DeviceSyncOutcome.TransientFailed -> null
@@ -266,7 +440,7 @@ class SyncManager(private val context: Context) {
         }
 
         val localDevice = ManagedDevice(
-            uuid = getDeviceUuid() ?: RemoteLogSync.LOCAL_DEVICE_KEY,
+            uuid = localDeviceFilterUuid() ?: RemoteLogSync.LOCAL_DEVICE_KEY,
             name = getLocalDeviceName(),
             isLocal = true,
             isTracking = false,
@@ -300,10 +474,14 @@ class SyncManager(private val context: Context) {
         data class TransientFailed(val message: String) : DeviceSyncOutcome()
     }
 
-    private fun syncDevicesFromServerOutcome(ip: String, token: String): DeviceSyncOutcome {
-        val request = Request.Builder()
-            .url(baseUrl(ip) + "/v1/devices")
-            .header("Authorization", "Bearer $token")
+    private fun authorizedRequest(url: String, token: String, deviceUuid: String?): Request.Builder {
+        val builder = Request.Builder().url(url).header("Authorization", "Bearer $token")
+        if (!deviceUuid.isNullOrBlank()) builder.header("X-Device-UUID", deviceUuid)
+        return builder
+    }
+
+    private fun syncDevicesFromServerOutcome(expected: Connection): DeviceSyncOutcome {
+        val request = authorizedRequest(baseUrl(expected.address) + "/v1/devices", expected.token, expected.uuid)
             .get()
             .build()
         return try {
@@ -313,20 +491,30 @@ class SyncManager(private val context: Context) {
                         val body = response.body?.string() ?: "[]"
                         val list = gson.fromJson(body, Array<ServerDevice>::class.java)?.toList() ?: emptyList()
                         val serverUuids = list.map { it.uuid }.toSet()
-                        val localUuid = getDeviceUuid()
-                        if (isActive() && localUuid != null && localUuid !in serverUuids) {
-                            clearRegistration()
-                            return DeviceSyncOutcome.AuthFailed("Device registration was removed. Register again.")
+                        updateFromServer(expected) {
+                            if (isActive() && expected.uuid !in serverUuids) {
+                                clearRegistration()
+                                DeviceSyncOutcome.AuthFailed("Device registration was removed. Register again.")
+                            } else {
+                                val excludeUuid = if (isReadOnly() && list.any { it.uuid == expected.uuid && it.isLogger() }) {
+                                    null
+                                } else {
+                                    expected.uuid
+                                }
+                                dbHelper.upsertRemoteDevicesFromServer(list, excludeUuid)
+                                DeviceSyncOutcome.Ok(list.associateBy { it.uuid })
+                            }
                         }
-                        dbHelper.upsertRemoteDevicesFromServer(list, localUuid)
-                        DeviceSyncOutcome.Ok(list.associateBy { it.uuid })
                     }
-                    response.code == 401 || response.code == 403 ->
+                    response.code == 401 || response.code == 403 -> updateFromServer(expected) {
                         DeviceSyncOutcome.AuthFailed(syncErrorMessage(response.code, "Device list"))
+                    }
                     else ->
                         DeviceSyncOutcome.TransientFailed(syncErrorMessage(response.code, "Device list"))
                 }
             }
+        } catch (e: ConnectionChangedException) {
+            DeviceSyncOutcome.AuthFailed(e.message.orEmpty())
         } catch (e: IOException) {
             DeviceSyncOutcome.TransientFailed("Device list failed: ${e.message}")
         } catch (e: Exception) {
@@ -334,37 +522,67 @@ class SyncManager(private val context: Context) {
         }
     }
 
-    fun subscribeDeviceBlocking(uuid: String, name: String?): Result<Int> {
-        if (!isActive()) return Result.failure(IOException("Device is waiting for admin approval"))
-        if (uuid.isBlank() || uuid == getDeviceUuid() || uuid == RemoteLogSync.LOCAL_DEVICE_KEY) {
-            return Result.failure(IOException("Cannot subscribe to this device"))
+    fun subscribeDeviceBlocking(uuid: String, name: String?): Result<Int> = synchronized(downloadLock) {
+        if (!isActive()) return@synchronized Result.failure(IOException("Device is waiting for admin approval"))
+        if (uuid.isBlank() || uuid == RemoteLogSync.LOCAL_DEVICE_KEY || (!isReadOnly() && uuid == getDeviceUuid())) {
+            return@synchronized Result.failure(IOException("Cannot subscribe to this device"))
         }
-        val (ip, token) = connection() ?: return Result.failure(IOException("Not registered"))
-        val source = when (val outcome = syncDevicesFromServerOutcome(ip, token)) {
+        val expected = connection() ?: return@synchronized Result.failure(IOException("Not registered"))
+        val source = when (val outcome = syncDevicesFromServerOutcome(expected)) {
             is DeviceSyncOutcome.Ok -> outcome.byUuid[uuid]
-            is DeviceSyncOutcome.AuthFailed -> return Result.failure(IOException(outcome.message))
-            is DeviceSyncOutcome.TransientFailed -> return Result.failure(IOException(outcome.message))
+            is DeviceSyncOutcome.AuthFailed -> return@synchronized Result.failure(IOException(outcome.message))
+            is DeviceSyncOutcome.TransientFailed -> return@synchronized Result.failure(IOException(outcome.message))
         }
         if (source == null || !source.isLogger()) {
-            return Result.failure(IOException("Only active logger devices can be subscribed to"))
+            return@synchronized Result.failure(IOException("Only active logger devices can be subscribed to"))
         }
-        val existing = dbHelper.getRemoteDevices().find { it.uuid == uuid }
-        val wasTracked = existing?.isTracking == true
-        val hadLocalLogs = existing?.hasLocalLogs == true
-        synchronized(remoteDbLock) {
-            dbHelper.setRemoteDeviceTracking(uuid, name, true)
+        val isNewSubscription = try {
+            updateFromServer(expected) {
+                val existing = dbHelper.getRemoteDevices().find { it.uuid == uuid }
+                dbHelper.setRemoteDeviceTracking(uuid, name, true)
+                existing?.isTracking != true && existing?.hasLocalLogs != true
+            }
+        } catch (e: ConnectionChangedException) {
+            return@synchronized Result.failure(e)
         }
-        return when (val result = downloadDeviceLogsBlocking(deviceUuid = uuid)) {
+        when (val result = downloadDeviceLogsBlocking(uuid, expected)) {
             is DownloadResult.Success -> Result.success(result.count)
             is DownloadResult.Failed -> {
-                if (!wasTracked && !hadLocalLogs) {
-                    synchronized(remoteDbLock) {
-                        dbHelper.setRemoteDeviceTracking(uuid, null, false)
+                if (isNewSubscription) {
+                    // Drop any partial batches committed before the failure.
+                    try {
+                        updateFromServer(expected) { dbHelper.unsubscribeRemoteDevice(uuid) }
+                    } catch (_: ConnectionChangedException) {
+                        // Switching servers already cleared the previous subscription.
                     }
                 }
                 Result.failure(IOException(result.message))
             }
         }
+    }
+
+    fun subscribeAllLoggersBlocking(): Result<Pair<Int, Int>> {
+        if (!isActive()) return Result.failure(IOException("Device is waiting for admin approval"))
+        val current = connection() ?: return Result.failure(IOException("Not registered"))
+        val serverDevices = when (val outcome = syncDevicesFromServerOutcome(current)) {
+            is DeviceSyncOutcome.Ok -> outcome.byUuid
+            is DeviceSyncOutcome.AuthFailed -> return Result.failure(IOException(outcome.message))
+            is DeviceSyncOutcome.TransientFailed -> return Result.failure(IOException(outcome.message))
+        }
+        val candidates = dbHelper.getRemoteDevices().filter { row ->
+            row.role == LOGGER && !row.isTracking && serverDevices[row.uuid]?.isLogger() == true
+        }
+        var subscribed = 0
+        var downloaded = 0
+        for (device in candidates) {
+            val result = subscribeDeviceBlocking(device.uuid, device.name)
+            if (result.isFailure) {
+                return Result.failure(result.exceptionOrNull() ?: IOException("Could not subscribe to ${device.name}"))
+            }
+            subscribed++
+            downloaded += result.getOrDefault(0)
+        }
+        return Result.success(subscribed to downloaded)
     }
 
     fun unsubscribeDeviceBlocking(uuid: String) {
@@ -378,16 +596,23 @@ class SyncManager(private val context: Context) {
         data class Failed(val message: String, val retry: Boolean) : DownloadResult()
     }
 
-    fun downloadDeviceLogsBlocking(deviceUuid: String? = null): DownloadResult = synchronized(downloadLock) {
+    fun downloadDeviceLogsBlocking(deviceUuid: String? = null): DownloadResult =
+        downloadDeviceLogsBlocking(deviceUuid, null)
+
+    private fun downloadDeviceLogsBlocking(deviceUuid: String?, expected: Connection?): DownloadResult = synchronized(downloadLock) {
+        val current = connection()
+        if (expected != null && expected != current) {
+            return@synchronized DownloadResult.Failed("Sync server connection changed", retry = false)
+        }
         if (!isActive()) return@synchronized DownloadResult.Success(0)
-        val (ip, token) = connection()
-            ?: return@synchronized DownloadResult.Failed("Not registered", retry = false)
+        if (current == null) return@synchronized DownloadResult.Failed("Not registered", retry = false)
+        val (ip, token) = current
 
         if (deviceUuid == null && dbHelper.getTrackedRemoteDevices(null).isEmpty()) {
             return@synchronized DownloadResult.Success(0)
         }
 
-        val serverByUuid = when (val outcome = syncDevicesFromServerOutcome(ip, token)) {
+        val serverByUuid = when (val outcome = syncDevicesFromServerOutcome(current)) {
             is DeviceSyncOutcome.Ok -> outcome.byUuid
             is DeviceSyncOutcome.AuthFailed -> return@synchronized DownloadResult.Failed(outcome.message, retry = false)
             is DeviceSyncOutcome.TransientFailed -> emptyMap()
@@ -397,9 +622,7 @@ class SyncManager(private val context: Context) {
         if (devices.isEmpty()) return@synchronized DownloadResult.Success(0)
 
         val payload = devices.map { DeviceLogsRequest(it.uuid, it.name, it.lastSyncId, true) }
-        val request = Request.Builder()
-            .url(baseUrl(ip) + "/v1/devices/")
-            .header("Authorization", "Bearer $token")
+        val request = authorizedRequest(baseUrl(ip) + "/v1/devices/", token, current.uuid)
             .post(gson.toJson(payload).toRequestBody("application/json".toMediaType()))
             .build()
 
@@ -412,7 +635,7 @@ class SyncManager(private val context: Context) {
                         val cursors = devices.associate { it.uuid to it.lastSyncId }
                         val (count, maxIds) = JsonReader(body.charStream()).use { reader ->
                             RemoteLogSync.parseBackendLogStream(reader, gson, allowed, cursors) { batch ->
-                                synchronized(remoteDbLock) {
+                                updateFromServer(current) {
                                     val stillTracked = batch.filter { dbHelper.isRemoteDeviceTracked(it.deviceUuid) }
                                     if (stillTracked.isNotEmpty()) {
                                         dbHelper.insertRemoteLogsBatch(stillTracked)
@@ -420,7 +643,7 @@ class SyncManager(private val context: Context) {
                                 }
                             }
                         }
-                        synchronized(remoteDbLock) {
+                        updateFromServer(current) {
                             for ((uuid, maxId) in maxIds) {
                                 if (dbHelper.isRemoteDeviceTracked(uuid)) {
                                     dbHelper.advanceRemoteDeviceSyncId(uuid, maxId)
@@ -429,15 +652,18 @@ class SyncManager(private val context: Context) {
                         }
                         DownloadResult.Success(count)
                     }
-                    response.code == 405 -> downloadLegacyDeviceLogs(ip, token, devices, serverByUuid)
-                    response.code == 401 || response.code == 403 ->
+                    response.code == 405 -> downloadLegacyDeviceLogs(current, devices, serverByUuid)
+                    response.code == 401 || response.code == 403 -> updateFromServer(current) {
                         DownloadResult.Failed(syncErrorMessage(response.code, "Download"), retry = false)
+                    }
                     else -> {
                         val retry = response.code >= 500 || response.code == 408 || response.code == 429
                         DownloadResult.Failed(syncErrorMessage(response.code, "Download"), retry)
                     }
                 }
             }
+        } catch (e: ConnectionChangedException) {
+            DownloadResult.Failed(e.message.orEmpty(), retry = false)
         } catch (e: IOException) {
             DownloadResult.Failed("Download failed: ${e.message}", retry = true)
         } catch (e: Exception) {
@@ -446,30 +672,38 @@ class SyncManager(private val context: Context) {
     }
 
     private fun downloadLegacyDeviceLogs(
-        ip: String,
-        token: String,
+        expected: Connection,
         devices: List<RemoteDeviceRow>,
         serverByUuid: Map<String, ServerDevice>
     ): DownloadResult {
         var total = 0
+        var backedOff = RemoteLogSync.legacyFetchBackedOff(
+            prefs.getLong(PREF_LEGACY_BACKOFF_UNTIL_MS, 0L), System.currentTimeMillis()
+        )
+        var updateRequired = false
         for (device in devices) {
             if (RemoteLogSync.shouldSkipLegacyDeviceFetch(device.lastSyncId, serverByUuid[device.uuid]?.last_sync_id)) {
                 continue
             }
-            val request = Request.Builder()
-                .url(baseUrl(ip) + "/v1/devices/${device.uuid}?after=${device.lastSyncId}")
-                .header("Authorization", "Bearer $token")
-                .get()
-                .build()
+            if (backedOff && device.lastSyncId > 0L) {
+                updateRequired = true
+                continue
+            }
+            val request = authorizedRequest(
+                baseUrl(expected.address) + "/v1/devices/${device.uuid}?after=${device.lastSyncId}",
+                expected.token,
+                expected.uuid
+            ).get().build()
             client.newCall(request).execute().use { response ->
                 when {
                     response.code == 404 -> {
-                        synchronized(remoteDbLock) {
+                        updateFromServer(expected) {
                             dbHelper.setRemoteDeviceTracking(device.uuid, null, false)
                         }
                     }
-                    response.code == 401 || response.code == 403 ->
-                        return DownloadResult.Failed(syncErrorMessage(response.code, "Download"), retry = false)
+                    response.code == 401 || response.code == 403 -> return updateFromServer(expected) {
+                        DownloadResult.Failed(syncErrorMessage(response.code, "Download"), retry = false)
+                    }
                     !response.isSuccessful -> {
                         val retry = response.code >= 500 || response.code == 408 || response.code == 429
                         return DownloadResult.Failed(syncErrorMessage(response.code, "Download"), retry)
@@ -478,17 +712,32 @@ class SyncManager(private val context: Context) {
                         val body = response.body ?: return@use
                         val allowed = setOf(device.uuid)
                         val cursors = mapOf(device.uuid to device.lastSyncId)
-                        val (count, maxIds) = JsonReader(body.charStream()).use { reader ->
-                            RemoteLogSync.parseBackendLogStream(reader, gson, allowed, cursors) { batch ->
-                                synchronized(remoteDbLock) {
-                                    val stillTracked = batch.filter { dbHelper.isRemoteDeviceTracked(it.deviceUuid) }
-                                    if (stillTracked.isNotEmpty()) {
-                                        dbHelper.insertRemoteLogsBatch(stillTracked)
+                        val (count, maxIds) = try {
+                            JsonReader(body.charStream()).use { reader ->
+                                RemoteLogSync.parseBackendLogStream(
+                                    reader, gson, allowed, cursors, abortWhenCursorIgnored = true
+                                ) { batch ->
+                                    updateFromServer(expected) {
+                                        val stillTracked = batch.filter { dbHelper.isRemoteDeviceTracked(it.deviceUuid) }
+                                        if (stillTracked.isNotEmpty()) {
+                                            dbHelper.insertRemoteLogsBatch(stillTracked)
+                                        }
                                     }
                                 }
                             }
+                        } catch (_: RemoteLogSync.CursorIgnoredException) {
+                            // Old server ignores ?after= and sends its full history; stop and do not retry soon.
+                            updateFromServer(expected) {
+                                prefs.edit().putLong(
+                                    PREF_LEGACY_BACKOFF_UNTIL_MS,
+                                    System.currentTimeMillis() + RemoteLogSync.LEGACY_FULL_DOWNLOAD_BACKOFF_MS
+                                ).apply()
+                            }
+                            backedOff = true
+                            updateRequired = true
+                            return@use
                         }
-                        synchronized(remoteDbLock) {
+                        updateFromServer(expected) {
                             maxIds[device.uuid]?.let { maxId ->
                                 if (dbHelper.isRemoteDeviceTracked(device.uuid)) {
                                     dbHelper.advanceRemoteDeviceSyncId(device.uuid, maxId)
@@ -500,12 +749,16 @@ class SyncManager(private val context: Context) {
                 }
             }
         }
-        return DownloadResult.Success(total)
+        return if (updateRequired) {
+            DownloadResult.Failed("Update the sync server to keep downloaded device logs up to date.", retry = false)
+        } else {
+            DownloadResult.Success(total)
+        }
     }
 
     fun fetchActiveDevices(onComplete: (Result<List<ServerDevice>>) -> Unit) {
-        val (ip, token) = connection() ?: return onComplete(Result.failure(IOException("Not registered")))
-        val request=Request.Builder().url(baseUrl(ip)+"/v1/devices").header("Authorization","Bearer $token").get().build()
+        val (ip, token, uuid) = connection() ?: return onComplete(Result.failure(IOException("Not registered")))
+        val request = authorizedRequest(baseUrl(ip) + "/v1/devices", token, uuid).get().build()
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call,e: IOException) = onComplete(Result.failure(e))
             override fun onResponse(call: Call,response: Response) {
@@ -517,6 +770,7 @@ class SyncManager(private val context: Context) {
     }
 
     fun uploadAllLogs(onComplete: (Boolean, String) -> Unit) {
+        if (isReadOnly()) return onComplete(false, "Uploads are disabled in read-only mode")
         Thread {
             UsageLogImporter(context).importNow()
             postAllLogs(reupload = false, onComplete)
@@ -524,6 +778,7 @@ class SyncManager(private val context: Context) {
     }
 
     fun reuploadAllLogs(onComplete: (Boolean, String) -> Unit) {
+        if (isReadOnly()) return onComplete(false, "Uploads are disabled in read-only mode")
         if (!isRegistered()) {
             onComplete(false, "Not registered")
             return
@@ -536,6 +791,7 @@ class SyncManager(private val context: Context) {
     }
 
     private fun postAllLogs(reupload: Boolean, onComplete: (Boolean, String) -> Unit) {
+        if (isReadOnly()) return onComplete(false, "Uploads are disabled in read-only mode")
         if (isConsumer(context)) return onComplete(false, "Consumer devices cannot upload activity")
         val (ip, token, deviceUuid) = connection() ?: return onComplete(false, "Not registered")
 
@@ -558,13 +814,13 @@ class SyncManager(private val context: Context) {
             null
         }
         if (failure != null) return onComplete(false, failure)
-        if (uploaded == 0) return finishNotesSync(ip, token, "Notes synced", onComplete)
-        finishNotesSync(ip, token, "${if (reupload) "Re-uploaded" else "Uploaded"} $uploaded logs", onComplete)
+        if (uploaded == 0) return finishNotesSync(ip, token, deviceUuid, "Notes synced", onComplete)
+        finishNotesSync(ip, token, deviceUuid, "${if (reupload) "Re-uploaded" else "Uploaded"} $uploaded logs", onComplete)
     }
 
     fun sync(onComplete: (Boolean, String) -> Unit) {
         Thread {
-            UsageLogImporter(context).importNow()
+            if (!isReadOnly()) UsageLogImporter(context).importNow()
             syncImported(onComplete)
         }.start()
     }
@@ -572,24 +828,44 @@ class SyncManager(private val context: Context) {
     private fun syncImported(onComplete: (Boolean, String) -> Unit) {
         if (!isConfigured()) return onComplete(false, "Not configured")
         val (ip, token, deviceUuid) = connection() ?: return onComplete(false, "Not configured")
+        val readOnly = isReadOnly()
 
         val uploadResult = uploadChanges(ip, token, deviceUuid)
         if (uploadResult is UploadResult.Failed) {
             return onComplete(false, uploadResult.message)
         }
-        try { ManualTimerStore.sync(context, client, baseUrl(ip), token) }
-        catch (e: Exception) { return onComplete(false, "Manual timer sync failed: ${e.message}") }
-        try { NotesStore.sync(context, client, baseUrl(ip), token) }
-        catch (e: Exception) { return onComplete(false, "Notes sync failed: ${e.message}") }
+        val pulledManualEntries = try {
+            ManualTimerStore.sync(context, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
+        } catch (e: Exception) {
+            return onComplete(false, "Manual timer sync failed: ${e.message}")
+        }
+        try {
+            NotesStore.sync(context, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
+        } catch (e: Exception) {
+            return onComplete(false, "Notes sync failed: ${e.message}")
+        }
+        val pulledRules = try {
+            AppRulesStore.sync(context, dbHelper, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
+        } catch (e: Exception) {
+            return onComplete(false, "App rules sync failed: ${e.message}")
+        }
 
         val downloaded = when (val downloadResult = downloadDeviceLogsBlocking(null)) {
             is DownloadResult.Success -> downloadResult.count
-            is DownloadResult.Failed -> return onComplete(false, downloadResult.message)
+            is DownloadResult.Failed -> {
+                resetNextAutoPush()
+                return onComplete(false, downloadResult.message)
+            }
         }
         resetNextAutoPush()
-        val pushed = (uploadResult as? UploadResult.Sent)?.logs ?: 0
-        val deleted = (uploadResult as? UploadResult.Sent)?.deleted ?: 0
-        onComplete(true, RemoteLogSync.formatSyncSummary(pushed, deleted, downloaded))
+        val summary = if (readOnly) {
+            ReadOnlySyncGuard.formatReadOnlySyncSummary(downloaded, pulledManualEntries, pulledRules)
+        } else {
+            val pushed = (uploadResult as? UploadResult.Sent)?.logs ?: 0
+            val deleted = (uploadResult as? UploadResult.Sent)?.deleted ?: 0
+            RemoteLogSync.formatSyncSummary(pushed, deleted, downloaded)
+        }
+        onComplete(true, summary)
     }
 
     private sealed class UploadResult {
@@ -600,14 +876,14 @@ class SyncManager(private val context: Context) {
 
     /** True when a sync would send finished logs or deletions to the server. Reads the database only. */
     fun hasChangesToUpload(): Boolean =
-        !isConsumer(context) && isConfigured() && (finishedLogsToUpload().isNotEmpty() || dbHelper.getDeletedLogIds().isNotEmpty())
+        !isReadOnly() && !isConsumer(context) && isConfigured() && (finishedLogsToUpload().isNotEmpty() || dbHelper.getDeletedLogIds().isNotEmpty())
 
     private fun finishedLogsToUpload(): List<LogEntry> =
         RunningLogs.finished { dbHelper.getLogsAfter(prefs.getLong(PREF_LAST_PUSHED_LOG_ID, 0L)) }
 
     /** Uploads finished logs and deletions. Blocks on the network. */
     private fun uploadChanges(ip: String, token: String, deviceUuid: String): UploadResult = synchronized(uploadLock) {
-        if (isConsumer(context)) return@synchronized UploadResult.NothingToSend
+        if (isReadOnly() || isConsumer(context)) return@synchronized UploadResult.NothingToSend
         val logs = finishedLogsToUpload()
         val deletedIds = dbHelper.getDeletedLogIds()
         if (logs.isEmpty() && deletedIds.isEmpty()) return@synchronized UploadResult.NothingToSend
@@ -635,15 +911,21 @@ class SyncManager(private val context: Context) {
         .post(gson.toJson(payload).toRequestBody("application/json".toMediaType()))
         .build()
 
-    private fun finishNotesSync(ip: String, token: String, message: String, onComplete: (Boolean, String) -> Unit) {
-        try { ManualTimerStore.sync(context, client, baseUrl(ip), token) }
+    private fun finishNotesSync(ip: String, token: String, deviceUuid: String, message: String, onComplete: (Boolean, String) -> Unit) {
+        val readOnly = isReadOnly()
+        try { ManualTimerStore.sync(context, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid) }
         catch (e: Exception) { return onComplete(false, "Manual timer sync failed: ${e.message}") }
         try {
-            NotesStore.sync(context, client, baseUrl(ip), token)
+            NotesStore.sync(context, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
+        } catch (e: Exception) {
+            return onComplete(false, "Notes sync failed: ${e.message}")
+        }
+        try {
+            AppRulesStore.sync(context, dbHelper, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
             resetNextAutoPush()
             onComplete(true, message)
         } catch (e: Exception) {
-            onComplete(false, "Notes sync failed: ${e.message}")
+            onComplete(false, "App rules sync failed: ${e.message}")
         }
     }
 
@@ -655,15 +937,55 @@ class SyncManager(private val context: Context) {
         val shouldRetry: Boolean = false
     )
 
+    fun hasLocalChanges(): Boolean =
+        isReadOnly() && (
+            NotesStore.hasLocalChanges(context) ||
+                ManualTimerStore.hasLocalChanges(context) ||
+                AppRulesStore.hasLocalChanges(context) ||
+                dbHelper.getDeletedLogIds().isNotEmpty()
+            )
+
+    fun resetLocalChangesBlocking(): BlockingSyncResult {
+        if (!isReadOnly()) return BlockingSyncResult(false, "Reset is only available in read-only mode")
+        if (!isConfigured()) return BlockingSyncResult(false, "Not configured")
+        if (!isActive()) return BlockingSyncResult(false, "Device is waiting for admin approval")
+        NotesStore.resetLocal(context)
+        ManualTimerStore.resetLocal(context)
+        AppRulesStore.resetLocal(context, dbHelper)
+        synchronized(remoteDbLock) {
+            dbHelper.clearAllDeletedLogs()
+            dbHelper.resetTrackedRemoteLogsForRedownload()
+        }
+        prefs.edit().remove(PREF_LEGACY_BACKOFF_UNTIL_MS).commit()
+        val result = syncBlocking()
+        return if (result.successful) {
+            BlockingSyncResult(true, "Reloaded fresh data from server (read-only)")
+        } else {
+            result
+        }
+    }
+
     fun syncBlocking(): BlockingSyncResult {
         if (!isConfigured()) return BlockingSyncResult(false, "Not configured")
         val (ip, token, deviceUuid) = connection() ?: return BlockingSyncResult(false, "Not configured")
+        val readOnly = isReadOnly()
         val statusResult = checkActivationBlocking(ip, token)
         if (!statusResult.successful || !isActive()) return statusResult
-        try { ManualTimerStore.sync(context, client, baseUrl(ip), token) }
-        catch (e: Exception) { return BlockingSyncResult(false, "Manual timer sync failed: ${e.message}", shouldRetry = true) }
-        try { NotesStore.sync(context, client, baseUrl(ip), token) }
-        catch (e: Exception) { return BlockingSyncResult(false, "Notes sync failed: ${e.message}", shouldRetry = true) }
+        val pulledManualEntries = try {
+            ManualTimerStore.sync(context, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
+        } catch (e: Exception) {
+            return BlockingSyncResult(false, "Manual timer sync failed: ${e.message}", shouldRetry = true)
+        }
+        try {
+            NotesStore.sync(context, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
+        } catch (e: Exception) {
+            return BlockingSyncResult(false, "Notes sync failed: ${e.message}", shouldRetry = true)
+        }
+        val pulledRules = try {
+            AppRulesStore.sync(context, dbHelper, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
+        } catch (e: Exception) {
+            return BlockingSyncResult(false, "App rules sync failed: ${e.message}", shouldRetry = true)
+        }
         val uploadResult = uploadChanges(ip, token, deviceUuid)
         if (uploadResult is UploadResult.Failed) {
             return BlockingSyncResult(false, uploadResult.message, uploadResult.retry)
@@ -673,7 +995,7 @@ class SyncManager(private val context: Context) {
             return BlockingSyncResult(false, downloadResult.message, downloadResult.retry)
         }
         val downloaded = (downloadResult as DownloadResult.Success).count
-        val hasSent = uploadResult is UploadResult.Sent || downloaded > 0
+        val hasSent = uploadResult is UploadResult.Sent || downloaded > 0 || pulledManualEntries > 0 || pulledRules
         return BlockingSyncResult(true, if (hasSent) "Synced" else "Nothing to sync")
     }
 
@@ -778,7 +1100,11 @@ class SyncManager(private val context: Context) {
     private fun baseUrl(address: String): String =
         requireNotNull(normalizeServerAddress(address)) { "Invalid saved sync server address" }.toString().trimEnd('/')
 
-    private data class ServerInfo(val id: String?, @SerializedName("device_roles") val deviceRoles: Boolean)
+    private data class ServerInfo(
+        val id: String?,
+        @SerializedName("device_roles") val deviceRoles: Boolean,
+        @SerializedName("full_sync") val fullSync: Boolean = false
+    )
     data class RegisterPayload(val name: String, val role: String)
     data class ServerDevice(
         val uuid: String,
@@ -851,6 +1177,19 @@ class SyncManager(private val context: Context) {
             context.getSharedPreferences("TimeTrackerPrefs", Context.MODE_PRIVATE)
                 .getString(PREF_DEVICE_ROLE, LOGGER) == CONSUMER
 
+        fun isReadOnly(context: Context): Boolean =
+            BuildConfig.DEBUG && context.getSharedPreferences("TimeTrackerPrefs", Context.MODE_PRIVATE)
+                .getBoolean(PREF_SYNC_READ_ONLY, true)
+
+        fun setReadOnly(context: Context, readOnly: Boolean) {
+            if (BuildConfig.DEBUG) {
+                context.getSharedPreferences("TimeTrackerPrefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_SYNC_READ_ONLY, readOnly)
+                    .commit()
+            }
+        }
+
         internal fun normalizeServerAddress(raw: String): HttpUrl? {
             val address = raw.trim()
             if (address.isEmpty() || address.contains('\\') || address.contains('@')) return null
@@ -866,6 +1205,7 @@ class SyncManager(private val context: Context) {
         private const val PREF_SERVER_IP = "server_ip"
         private const val PREF_SERVER_ID = "sync_server_id"
         private const val PREF_DEVICE_ROLES = "sync_device_roles"
+        private const val PREF_SYNC_READ_ONLY = "sync_read_only"
         private val connectionLock = Any()
         private const val PREF_DEVICE_UUID = "device_uuid"
         private const val PREF_DEVICE_TOKEN = "device_token"
@@ -873,6 +1213,7 @@ class SyncManager(private val context: Context) {
         private const val PREF_DEVICE_NAME = "device_name"
         private const val PREF_LAST_PUSHED_LOG_ID = "last_pushed_log_id"
         private const val PREF_NEXT_AUTO_PUSH_AT_MS = "next_auto_push_at_ms"
+        private const val PREF_LEGACY_BACKOFF_UNTIL_MS = "legacy_full_download_backoff_until_ms"
         private const val PREF_LOCAL_IN_CAL = "local_in_cal"
         private const val PREF_LOCAL_IN_STATS = "local_in_stats"
         /** One upload at a time, so two syncs never send the same logs or race on the cursor. */

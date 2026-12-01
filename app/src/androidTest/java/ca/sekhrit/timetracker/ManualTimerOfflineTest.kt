@@ -20,6 +20,7 @@ class ManualTimerOfflineTest {
         val context = object : ContextWrapper(target) {
             override fun getSharedPreferences(name: String, mode: Int) = target.getSharedPreferences(namespace + name, mode)
         }
+        SyncManager.setReadOnly(context, false)
         val server = MockWebServer()
         server.start()
         try {
@@ -59,6 +60,7 @@ class ManualTimerOfflineTest {
             override fun getSharedPreferences(name: String, mode: Int) = target.getSharedPreferences(namespace + name, mode)
         }
         val context = isolated()
+        SyncManager.setReadOnly(context, false)
         val timer = ManualTimerSync.Timer(UUID.randomUUID().toString(), "Offline work", "Personal", System.currentTimeMillis() / 1000 - 20)
         val server = MockWebServer()
         server.start()
