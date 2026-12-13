@@ -33,21 +33,47 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         "min_log_duration" to 1, "max_attach_distance" to 400, "lookahead_window" to 500,
         "min_timeblock_duration" to 300)
 
+    init {
+        PerfLog.init(context)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+            val sinceStart = android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()
+            PerfLog.record("app.process_to_plugin", System.currentTimeMillis() - sinceStart, sinceStart.toDouble(), "ok",
+                JSONObject(), JSONObject())
+        }
+    }
+
     @Command
     fun request(invoke: Invoke) {
         val args = invoke.getArgs()
         val operation = args.optString("operation")
         val payload = args.optJSONObject("payload") ?: JSONObject()
+        if (operation == "perf.record") {
+            // Timings from the React UI: queue them without waiting behind the worker.
+            PerfLog.recordFromJs(payload.optJSONArray("metrics"))
+            invoke.resolve()
+            PerfLog.flush()
+            return
+        }
+        val queuedAt = System.nanoTime()
         // SQLite/import and note commits must never block the UI thread.
         worker.execute {
+            val span = PerfLog.span("native.$operation")
+                .note("queue_ms", (System.nanoTime() - queuedAt) / 10_000L / 100.0)
             try {
-                when (operation) {
+                PerfLog.withCurrent(span) { when (operation) {
                     "state" -> {
                         val remoteDevices = db.getRemoteDevices()
                         val visibleRemoteUuids = remoteDevices.filter { it.isTracking || it.hasLocalLogs }.map { it.uuid }
+                        span.stage("remote_devices")
                         val firstLog = db.earliestLogTimestampMs(includeLocal = true, remoteDeviceUuids = visibleRemoteUuids)
+                        span.stage("first_log")
                         val devices = sync.getLocalDevicesSnapshot().map(::managedDeviceMap)
-                        host.runOnUiThread { safely(invoke) { state(firstLog, devices) } }
+                        span.stage("devices")
+                        host.runOnUiThread {
+                            span.stage("ui_thread_wait")
+                            safely(invoke) { state(firstLog, devices) }
+                            span.stage("state").done()
+                        }
                     }
                     "logs" -> invoke.resolveObject(logs(payload))
                     "usage" -> invoke.resolveObject(usage(payload))
@@ -298,9 +324,23 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                         else ManualTimerSync.stop(title, project, { invoke.reject(it) }, { invoke.resolve() })
                     }
                     else -> invoke.reject("Unknown mobile operation: $operation")
+                } }
+                // "state" finishes on the UI thread above.
+                if (operation != "state") {
+                    if (operation in CALLBACK_OPERATIONS) span.note("callback", true)
+                    span.done()
                 }
-            } catch (error: Exception) { invoke.reject(error.message ?: "Operation failed") }
+            } catch (error: Exception) {
+                span.note("error", error.message ?: error.javaClass.simpleName).done("error")
+                invoke.reject(error.message ?: "Operation failed")
+            }
         }
+    }
+
+    private companion object {
+        /** Operations that resolve from a callback; their native span covers only the dispatch. */
+        val CALLBACK_OPERATIONS = setOf("calendar.permission", "permission", "sync.check", "sync.register",
+            "sync.connectToken", "sync.approval", "sync.now", "sync.reupload", "timer.save", "timer.stop")
     }
 
     @PermissionCallback
@@ -449,6 +489,10 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             localInStats = sync.isLocalInStats(),
             remoteDevices = remoteDevices
         )
+        PerfLog.note("scope", scope); PerfLog.note("offset", offset); PerfLog.note("limit", limit)
+        PerfLog.note("range_hours", (end - start) / 3_600_000.0)
+        PerfLog.note("remote_devices", selection.remoteUuids.size); PerfLog.note("local", selection.includeLocal)
+        PerfLog.stage("devices")
         if (!selection.includeLocal && selection.remoteUuids.isEmpty()) return emptyList()
 
         val branches = mutableListOf<String>()
@@ -494,7 +538,9 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             ORDER BY start_timestamp DESC, is_remote ASC, device_uuid ASC, id DESC
             LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)"""
         db.readableDatabase.rawQuery(sql, args.toTypedArray()).use { cursor ->
+            var first = true
             while (cursor.moveToNext()) {
+                if (first) { PerfLog.stage("query_first_row"); first = false }
                 val row = mutableMapOf<String, Any?>()
                 cursor.columnNames.forEachIndexed { index, name ->
                     row[name] = when (cursor.getType(index)) {
@@ -517,6 +563,8 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                 result.add(row)
             }
         }
+        PerfLog.stage("read_rows")
+        PerfLog.note("rows", result.size)
         return result
     }
 
@@ -574,6 +622,11 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
 
         val skippedPatterns = db.getSkippedApps().map { it.pattern }
         val appGroups = db.getAppGroups().asReversed().map { AppRulesEngine.SyncedAppGroup(it.name, it.pattern) }
+        PerfLog.note("scope", scope); PerfLog.note("browser_only", browserOnly)
+        PerfLog.note("range_hours", (end - start) / 3_600_000.0); PerfLog.note("remote_devices", selection.remoteUuids.size)
+        PerfLog.stage("setup")
+        var localRows = 0
+        var remoteRows = 0
 
         if (selection.includeLocal) {
             // Iterate the range without sending the full log history across the bridge.
@@ -582,6 +635,7 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                 WHERE start_timestamp < CAST(? AS INTEGER) AND COALESCE(end_timestamp, start_timestamp + duration * 1000) > CAST(? AS INTEGER)""",
                 arrayOf(end.toString(), start.toString())).use { cursor ->
                 while (cursor.moveToNext()) {
+                    localRows++
                     val pkg = cursor.getString(0)
                     val rawAppLabel = cursor.getString(1)
                     if (skippedPatterns.any { AppRulesEngine.matchesSkipped(it, pkg, rawAppLabel ?: appName(pkg)) }) continue
@@ -591,6 +645,7 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                     accumulateUsage(pkg, rawDisplay, group, cursor.getLong(2), cursor.getLong(3), cursor.getLong(4), isRemote = false)
                 }
             }
+            PerfLog.stage("local")
         }
         if (selection.remoteUuids.isNotEmpty()) {
             val placeholders = selection.remoteUuids.joinToString(",") { "?" }
@@ -600,6 +655,7 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                   AND start_timestamp < CAST(? AS INTEGER) AND end_timestamp > CAST(? AS INTEGER)""",
                 args).use { cursor ->
                 while (cursor.moveToNext()) {
+                    remoteRows++
                     val rawApp = cursor.getString(0)
                     if (skippedPatterns.any { AppRulesEngine.matchesSkipped(it, rawApp, rawApp) }) continue
                     if (browserOnly && !RemoteLogSync.isBrowserAppName(rawApp)) continue
@@ -607,7 +663,9 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                     accumulateUsage(rawApp, rawApp, group, cursor.getLong(1), cursor.getLong(2), cursor.getLong(3), isRemote = true)
                 }
             }
+            PerfLog.stage("remote")
         }
+        PerfLog.note("local_rows", localRows); PerfLog.note("remote_rows", remoteRows); PerfLog.note("apps", apps.size)
         return mapOf("total" to total, "apps" to apps.values.sortedByDescending { it["seconds"] as Long },
             "days" to days.toSortedMap().map { mapOf("date" to it.key, "seconds" to it.value) })
     }

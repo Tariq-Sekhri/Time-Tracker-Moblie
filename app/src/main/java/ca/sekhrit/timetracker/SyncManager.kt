@@ -23,7 +23,22 @@ class SyncManager(private val context: Context) {
     }
     private val gson = Gson()
 
+    init { runCatching { PerfLog.init(context) } }
+
     fun isReadOnly(): Boolean = isReadOnly(context)
+
+    /** Posts a `{"metrics":[...]}` body to the server. False when this device must not upload. */
+    fun uploadPerfMetrics(body: String): Boolean {
+        if (isReadOnly() || !isActive()) return false
+        val (ip, token, uuid) = connection() ?: return false
+        val request = authorizedRequest(baseUrl(ip) + "/v1/perf", token, uuid)
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("Perf upload failed: HTTP ${response.code}")
+        }
+        return true
+    }
 
     fun hasServerIp(): Boolean = !getServerIp().isNullOrBlank()
 
@@ -599,7 +614,23 @@ class SyncManager(private val context: Context) {
     fun downloadDeviceLogsBlocking(deviceUuid: String? = null): DownloadResult =
         downloadDeviceLogsBlocking(deviceUuid, null)
 
-    private fun downloadDeviceLogsBlocking(deviceUuid: String?, expected: Connection?): DownloadResult = synchronized(downloadLock) {
+    private fun downloadDeviceLogsBlocking(deviceUuid: String?, expected: Connection?): DownloadResult {
+        val span = PerfLog.span("sync.download").note("device", deviceUuid ?: "all")
+        val result = try {
+            PerfLog.withCurrent(span) { downloadDeviceLogsUntimed(deviceUuid, expected) }
+        } catch (error: Exception) {
+            span.note("error", error.message).done("error")
+            throw error
+        }
+        when (result) {
+            is DownloadResult.Success -> span.note("rows", result.count).done()
+            is DownloadResult.Failed -> span.note("error", result.message).done("error")
+        }
+        return result
+    }
+
+    private fun downloadDeviceLogsUntimed(deviceUuid: String?, expected: Connection?): DownloadResult = synchronized(downloadLock) {
+        PerfLog.stage("lock")
         val current = connection()
         if (expected != null && expected != current) {
             return@synchronized DownloadResult.Failed("Sync server connection changed", retry = false)
@@ -617,9 +648,11 @@ class SyncManager(private val context: Context) {
             is DeviceSyncOutcome.AuthFailed -> return@synchronized DownloadResult.Failed(outcome.message, retry = false)
             is DeviceSyncOutcome.TransientFailed -> emptyMap()
         }
+        PerfLog.stage("device_list")
 
         val devices = dbHelper.getTrackedRemoteDevices(deviceUuid)
         if (devices.isEmpty()) return@synchronized DownloadResult.Success(0)
+        PerfLog.note("devices", devices.size)
 
         val payload = devices.map { DeviceLogsRequest(it.uuid, it.name, it.lastSyncId, true) }
         val request = authorizedRequest(baseUrl(ip) + "/v1/devices/", token, current.uuid)
@@ -630,6 +663,7 @@ class SyncManager(private val context: Context) {
             client.newCall(request).execute().use { response ->
                 when {
                     response.isSuccessful -> {
+                        PerfLog.stage("response")
                         val body = response.body ?: return@synchronized DownloadResult.Success(0)
                         val allowed = devices.map { it.uuid }.toSet()
                         val cursors = devices.associate { it.uuid to it.lastSyncId }
@@ -643,6 +677,7 @@ class SyncManager(private val context: Context) {
                                 }
                             }
                         }
+                        PerfLog.stage("parse_insert")
                         updateFromServer(current) {
                             for ((uuid, maxId) in maxIds) {
                                 if (dbHelper.isRemoteDeviceTracked(uuid)) {
@@ -820,8 +855,21 @@ class SyncManager(private val context: Context) {
 
     fun sync(onComplete: (Boolean, String) -> Unit) {
         Thread {
-            if (!isReadOnly()) UsageLogImporter(context).importNow()
-            syncImported(onComplete)
+            val span = PerfLog.span("sync.run")
+            try {
+                PerfLog.withCurrent(span) {
+                    if (!isReadOnly()) UsageLogImporter(context).importNow()
+                    PerfLog.stage("import")
+                    syncImported { ok, message ->
+                        span.note("message", message.take(200)).done(if (ok) "ok" else "error")
+                        PerfLog.flush(force = true)
+                        onComplete(ok, message)
+                    }
+                }
+            } catch (error: Exception) {
+                span.note("error", error.message).done("error")
+                throw error
+            }
         }.start()
     }
 
@@ -831,6 +879,7 @@ class SyncManager(private val context: Context) {
         val readOnly = isReadOnly()
 
         val uploadResult = uploadChanges(ip, token, deviceUuid)
+        PerfLog.stage("upload")
         if (uploadResult is UploadResult.Failed) {
             return onComplete(false, uploadResult.message)
         }
@@ -839,18 +888,21 @@ class SyncManager(private val context: Context) {
         } catch (e: Exception) {
             return onComplete(false, "Manual timer sync failed: ${e.message}")
         }
+        PerfLog.stage("manual")
         try {
             NotesStore.sync(context, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
         } catch (e: Exception) {
             return onComplete(false, "Notes sync failed: ${e.message}")
         }
+        PerfLog.stage("notes")
         val pulledRules = try {
             AppRulesStore.sync(context, dbHelper, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
         } catch (e: Exception) {
             return onComplete(false, "App rules sync failed: ${e.message}")
         }
+        PerfLog.stage("rules")
 
-        val downloaded = when (val downloadResult = downloadDeviceLogsBlocking(null)) {
+        val downloaded = when (val downloadResult = downloadDeviceLogsBlocking(null).also { PerfLog.stage("download") }) {
             is DownloadResult.Success -> downloadResult.count
             is DownloadResult.Failed -> {
                 resetNextAutoPush()
@@ -966,31 +1018,50 @@ class SyncManager(private val context: Context) {
     }
 
     fun syncBlocking(): BlockingSyncResult {
+        val span = PerfLog.span("sync.blocking")
+        val result = try {
+            PerfLog.withCurrent(span) { syncBlockingUntimed() }
+        } catch (error: Exception) {
+            span.note("error", error.message).done("error")
+            throw error
+        }
+        span.note("message", result.message.take(200)).done(if (result.successful) "ok" else "error")
+        PerfLog.flush()
+        return result
+    }
+
+    private fun syncBlockingUntimed(): BlockingSyncResult {
         if (!isConfigured()) return BlockingSyncResult(false, "Not configured")
         val (ip, token, deviceUuid) = connection() ?: return BlockingSyncResult(false, "Not configured")
         val readOnly = isReadOnly()
         val statusResult = checkActivationBlocking(ip, token)
+        PerfLog.stage("status")
         if (!statusResult.successful || !isActive()) return statusResult
         val pulledManualEntries = try {
             ManualTimerStore.sync(context, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
         } catch (e: Exception) {
             return BlockingSyncResult(false, "Manual timer sync failed: ${e.message}", shouldRetry = true)
         }
+        PerfLog.stage("manual")
         try {
             NotesStore.sync(context, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
         } catch (e: Exception) {
             return BlockingSyncResult(false, "Notes sync failed: ${e.message}", shouldRetry = true)
         }
+        PerfLog.stage("notes")
         val pulledRules = try {
             AppRulesStore.sync(context, dbHelper, client, baseUrl(ip), token, readOnly = readOnly, deviceUuid = deviceUuid)
         } catch (e: Exception) {
             return BlockingSyncResult(false, "App rules sync failed: ${e.message}", shouldRetry = true)
         }
+        PerfLog.stage("rules")
         val uploadResult = uploadChanges(ip, token, deviceUuid)
+        PerfLog.stage("upload")
         if (uploadResult is UploadResult.Failed) {
             return BlockingSyncResult(false, uploadResult.message, uploadResult.retry)
         }
         val downloadResult = downloadDeviceLogsBlocking(null)
+        PerfLog.stage("download")
         if (downloadResult is DownloadResult.Failed) {
             return BlockingSyncResult(false, downloadResult.message, downloadResult.retry)
         }

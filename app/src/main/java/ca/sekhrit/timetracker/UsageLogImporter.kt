@@ -20,6 +20,11 @@ class UsageLogImporter(private val context: Context) {
     private val categoryManager = CategoryManager(context)
 
     fun importNow(nowMs: Long = System.currentTimeMillis()): UsageImportResult =
+        PerfLog.time("import.usage") { span ->
+            importNowUntimed(nowMs).also { span.note("imported", it.importedCount).note("available", it.available) }
+        }
+
+    private fun importNowUntimed(nowMs: Long): UsageImportResult =
         synchronized(importLock) {
             if (SyncManager.isConsumer(context)) {
                 savePending(null)
