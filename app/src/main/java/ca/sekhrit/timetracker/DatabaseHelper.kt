@@ -5,12 +5,13 @@ import android.content.Context
 import android.database.sqlite.SQLiteConstraintException
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.util.concurrent.atomic.AtomicLong
 
 class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
 
     companion object {
         private const val DATABASE_NAME = "time_tracker.db"
-        private const val DATABASE_VERSION = 14
+        private const val DATABASE_VERSION = 15
 
         const val TABLE_LOGS = "logs"
         const val TABLE_SKIPPED_APPS = "skipped_apps"
@@ -60,6 +61,18 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         const val COLUMN_REG_PATTERN = "pattern"
 
         const val COLUMN_GROUP_NAME = "name"
+
+        /** Monotonic counter shared across all DatabaseHelper instances to invalidate compiled rule caches. */
+        val rulesVersion = AtomicLong(0L)
+
+        private fun bumpRulesVersion() {
+            rulesVersion.incrementAndGet()
+        }
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
     }
 
     override fun onCreate(db: SQLiteDatabase?) {
@@ -137,6 +150,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         """.trimIndent())
 
         createRemoteTables(db)
+        createLogTimeIndex(db)
         insertDefaultCategories(db)
     }
 
@@ -165,6 +179,18 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         """.trimIndent())
         db?.execSQL("CREATE INDEX IF NOT EXISTS idx_remote_logs_time ON $TABLE_REMOTE_LOGS(start_timestamp, end_timestamp)")
         db?.execSQL("CREATE INDEX IF NOT EXISTS idx_remote_logs_device ON $TABLE_REMOTE_LOGS(device_uuid, start_timestamp)")
+    }
+
+    /** Calendar and usage queries bound logs by start time; without this they scan the whole history. */
+    private fun createLogTimeIndex(db: SQLiteDatabase?) {
+        if (db == null) return
+        val hasLogsTable = db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            arrayOf(TABLE_LOGS)
+        ).use { it.moveToFirst() }
+        if (hasLogsTable) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_logs_start ON $TABLE_LOGS($COLUMN_START_TIMESTAMP)")
+        }
     }
 
     private fun insertDefaultSkippedApps(db: SQLiteDatabase?) {
@@ -316,6 +342,9 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 )"""
             )
             ensureMiscellaneousCategory(db)
+        }
+        if (oldVersion < 15 && newVersion >= 15) {
+            createLogTimeIndex(db)
         }
     }
 
@@ -523,6 +552,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         db.delete(TABLE_REMOTE_DEVICES, null, null)
         insertDefaultCategories(db)
         insertDefaultSkippedApps(db)
+        bumpRulesVersion()
     }
 
     fun deleteLog(id: Long) {
@@ -576,7 +606,8 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         }.map { it.id }
 
         db.beginTransaction()
-        return try {
+        var committed = false
+        try {
             idsToDelete.forEach { id ->
                 if (db.delete(TABLE_LOGS, "$COLUMN_ID=?", arrayOf(id.toString())) > 0) {
                     recordDeletedLogId(db, id)
@@ -585,10 +616,14 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
 
             // Persist the skip rule in the same transaction as its matching-log deletions.
             val values = ContentValues().apply { put(COLUMN_PATTERN, pattern) }
-            db.insertWithOnConflict(TABLE_SKIPPED_APPS, null, values, SQLiteDatabase.CONFLICT_IGNORE)
-                .also { db.setTransactionSuccessful() }
+            return db.insertWithOnConflict(TABLE_SKIPPED_APPS, null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                .also {
+                    db.setTransactionSuccessful()
+                    committed = true
+                }
         } finally {
             db.endTransaction()
+            if (committed) bumpRulesVersion()
         }
     }
 
@@ -603,6 +638,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 arrayOf(id.toString())
             )
             require(updated > 0) { "Skipped app rule no longer exists" }
+            bumpRulesVersion()
         } catch (_: SQLiteConstraintException) {
             throw IllegalArgumentException("This skipped app pattern already exists")
         }
@@ -615,10 +651,12 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
 
     fun deleteSkippedApp(id: Long) {
         writableDatabase.delete(TABLE_SKIPPED_APPS, "$COLUMN_ID=?", arrayOf(id.toString()))
+        bumpRulesVersion()
     }
 
     fun deleteAllSkippedApps() {
         writableDatabase.delete(TABLE_SKIPPED_APPS, null, null)
+        bumpRulesVersion()
     }
 
     fun countMatchingLogs(pattern: String): Int {
@@ -907,11 +945,11 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 }
             }
         }
-        if (remoteDeviceUuids.isNotEmpty()) {
-            val placeholders = remoteDeviceUuids.joinToString(",") { "?" }
+        for (uuid in remoteDeviceUuids) {
+            // Query each device individually so SQLite does an O(log N) leftmost seek on idx_remote_logs_device.
             readableDatabase.rawQuery(
-                "SELECT MIN(start_timestamp) FROM $TABLE_REMOTE_LOGS WHERE device_uuid IN ($placeholders)",
-                remoteDeviceUuids.toTypedArray()
+                "SELECT MIN(start_timestamp) FROM $TABLE_REMOTE_LOGS WHERE device_uuid = ?",
+                arrayOf(uuid)
             ).use { cursor ->
                 if (cursor.moveToFirst() && !cursor.isNull(0)) {
                     val value = cursor.getLong(0)
@@ -993,6 +1031,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         return try {
             val id = writableDatabase.insertOrThrow(TABLE_CATEGORIES, null, values)
             if (id < 0L) error("Could not create category")
+            bumpRulesVersion()
             id
         } catch (_: SQLiteConstraintException) {
             throw IllegalArgumentException("A category with this name already exists here")
@@ -1039,6 +1078,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         }
         try {
             writableDatabase.update(TABLE_CATEGORIES, values, "$COLUMN_ID = ?", arrayOf(id.toString()))
+            bumpRulesVersion()
         } catch (_: SQLiteConstraintException) {
             throw IllegalArgumentException("A category with this name already exists here")
         }
@@ -1047,6 +1087,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
     fun deleteCategory(id: Long, cascade: Boolean) {
         val db = writableDatabase
         db.beginTransaction()
+        var committed = false
         try {
             val current = db.rawQuery(
                 "SELECT $COLUMN_CAT_NAME, $COLUMN_CAT_PARENT_ID FROM $TABLE_CATEGORIES WHERE $COLUMN_ID = ?",
@@ -1085,8 +1126,10 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
                 db.delete(TABLE_CATEGORIES, "$COLUMN_ID = ?", arrayOf(removedId.toString()))
             }
             db.setTransactionSuccessful()
+            committed = true
         } finally {
             db.endTransaction()
+            if (committed) bumpRulesVersion()
         }
     }
 
@@ -1114,7 +1157,9 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             put(COLUMN_REG_CAT_ID, categoryId)
             put(COLUMN_REG_PATTERN, pattern)
         }
-        return writableDatabase.insertOrThrow(TABLE_REGEX, null, values)
+        return writableDatabase.insertOrThrow(TABLE_REGEX, null, values).also {
+            bumpRulesVersion()
+        }
     }
 
     fun updateCategoryRegex(id: Long, categoryId: Long, pattern: String) {
@@ -1148,6 +1193,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             put(COLUMN_REG_PATTERN, pattern)
         }
         writableDatabase.update(TABLE_REGEX, values, "$COLUMN_ID = ?", arrayOf(id.toString()))
+        bumpRulesVersion()
     }
 
     fun deleteCategoryRegex(id: Long) {
@@ -1172,6 +1218,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             }
         }
         writableDatabase.delete(TABLE_REGEX, "$COLUMN_ID = ?", arrayOf(id.toString()))
+        bumpRulesVersion()
     }
 
     fun getAppGroups(): List<AppGroupRow> {
@@ -1196,7 +1243,9 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             put(COLUMN_PATTERN, pattern)
         }
         return try {
-            writableDatabase.insertOrThrow(TABLE_APP_GROUPS, null, values)
+            writableDatabase.insertOrThrow(TABLE_APP_GROUPS, null, values).also {
+                bumpRulesVersion()
+            }
         } catch (_: SQLiteConstraintException) {
             throw IllegalArgumentException("An app group with this pattern already exists")
         }
@@ -1216,10 +1265,12 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             throw IllegalArgumentException("An app group with this pattern already exists")
         }
         require(updated > 0) { "App group $id does not exist" }
+        bumpRulesVersion()
     }
 
     fun deleteAppGroup(id: Long) {
         writableDatabase.delete(TABLE_APP_GROUPS, "$COLUMN_ID = ?", arrayOf(id.toString()))
+        bumpRulesVersion()
     }
 
     fun exportRulesPayload(
@@ -1274,6 +1325,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
         val payload = AppRulesEngine.normalize(rawPayload)
         val db = writableDatabase
         db.beginTransaction()
+        var committed = false
         try {
             if (payload.categories.isNotEmpty()) {
                 val existingCats = getCategories()
@@ -1378,14 +1430,17 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             }
 
             db.setTransactionSuccessful()
+            committed = true
         } finally {
             db.endTransaction()
+            if (committed) bumpRulesVersion()
         }
     }
 
     fun resetRulesToDefaults() {
         val db = writableDatabase
         db.beginTransaction()
+        var committed = false
         try {
             db.delete(TABLE_SKIPPED_APPS, null, null)
             db.delete(TABLE_APP_GROUPS, null, null)
@@ -1393,8 +1448,10 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME
             db.delete(TABLE_CATEGORIES, null, null)
             insertDefaultCategories(db)
             db.setTransactionSuccessful()
+            committed = true
         } finally {
             db.endTransaction()
+            if (committed) bumpRulesVersion()
         }
     }
 }

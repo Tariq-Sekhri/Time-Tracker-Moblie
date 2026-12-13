@@ -301,14 +301,85 @@ object AppRulesEngine {
         return runCatching { Regex(translated) }.getOrNull()
     }
 
+    sealed class PatternMatcher {
+        data class Exact(val literal: String, val ignoreCase: Boolean) : PatternMatcher()
+        data class Contains(val literal: String, val ignoreCase: Boolean) : PatternMatcher()
+        data class StartsWith(val literal: String, val ignoreCase: Boolean) : PatternMatcher()
+        data class EndsWith(val literal: String, val ignoreCase: Boolean) : PatternMatcher()
+        data class GeneralRegex(val regex: Regex) : PatternMatcher()
+
+        fun matches(text: String): Boolean = when (this) {
+            is Exact -> text.equals(literal, ignoreCase = ignoreCase)
+            is Contains -> text.contains(literal, ignoreCase = ignoreCase)
+            is StartsWith -> text.startsWith(literal, ignoreCase = ignoreCase)
+            is EndsWith -> text.endsWith(literal, ignoreCase = ignoreCase)
+            is GeneralRegex -> regex.containsMatchIn(text)
+        }
+    }
+
+    private const val SIMPLE_ESCAPABLE = "\\.^$*+?()[]{}|-"
+    private const val REGEX_META = ".^$*+?()[]{}|"
+
+    /**
+     * Parses literal and anchored-literal patterns without compiling java.util.regex.Pattern.
+     * Escapes are restricted to standard regex metacharacters valid in Rust, Java, and JS `u`-mode.
+     */
+    fun parseSimplePattern(pattern: String): PatternMatcher? {
+        if (pattern.trim().isEmpty()) return null
+        var idx = 0
+        var ignoreCase = false
+        if (pattern.startsWith("(?i)")) {
+            ignoreCase = true
+            idx += 4
+        }
+        var anchoredStart = false
+        if (idx < pattern.length && pattern[idx] == '^') {
+            anchoredStart = true
+            idx += 1
+        }
+        var anchoredEnd = false
+        val sb = StringBuilder(pattern.length - idx)
+        while (idx < pattern.length) {
+            val ch = pattern[idx]
+            if (ch == '\\') {
+                if (idx + 1 >= pattern.length) return null
+                val next = pattern[idx + 1]
+                if (next !in SIMPLE_ESCAPABLE) return null
+                sb.append(next)
+                idx += 2
+                continue
+            }
+            if (ch == '$' && idx == pattern.length - 1) {
+                anchoredEnd = true
+                break
+            }
+            if (ch in REGEX_META) return null
+            sb.append(ch)
+            idx++
+        }
+        val literal = sb.toString()
+        return when {
+            anchoredStart && anchoredEnd -> PatternMatcher.Exact(literal, ignoreCase)
+            anchoredStart -> PatternMatcher.StartsWith(literal, ignoreCase)
+            anchoredEnd -> PatternMatcher.EndsWith(literal, ignoreCase)
+            else -> PatternMatcher.Contains(literal, ignoreCase)
+        }
+    }
+
+    fun compileMatcher(pattern: String): PatternMatcher? =
+        parseSimplePattern(pattern) ?: compileRegex(pattern)?.let { PatternMatcher.GeneralRegex(it) }
+
     fun validatePattern(pattern: String) {
         require(pattern.trim().isNotEmpty()) { "Pattern cannot be empty" }
         require(pattern.toByteArray(Charsets.UTF_8).size <= MAX_PATTERN_BYTES) {
             "Pattern cannot exceed $MAX_PATTERN_BYTES bytes"
         }
+        if (parseSimplePattern(pattern) != null) return
         require(!hasJavaOnlySyntax(pattern)) { "This pattern is not supported by Time Tracker sync" }
         requireNotNull(compileRegex(pattern)) { "Invalid regex pattern" }
     }
+
+    fun isValidPattern(pattern: String): Boolean = runCatching { validatePattern(pattern) }.isSuccess
 
     private fun hasJavaOnlySyntax(pattern: String): Boolean {
         var depth = 0

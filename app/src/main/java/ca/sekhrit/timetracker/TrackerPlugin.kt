@@ -17,6 +17,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /** The only bridge exposed to the bundled React UI. Credentials stay in Kotlin. */
@@ -28,7 +29,10 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
     private val prefs by lazy { context.getSharedPreferences("TimeTrackerPrefs", Context.MODE_PRIVATE) }
     private val googleCalendar by lazy { GoogleCalendarImport(context, prefs) }
     private val worker = Executors.newSingleThreadExecutor()
-    private val labels = mutableMapOf<String, String>()
+    private val readExecutor = Executors.newFixedThreadPool(2)
+    private val labels = ConcurrentHashMap<String, String>()
+    private val rulesLock = Any()
+    @Volatile private var cachedRules: CalendarBlockBuilder.CompiledRules? = null
     private val integerSettings = mapOf("day_start_hour" to 6, "min_app_duration" to 0,
         "min_log_duration" to 1, "max_attach_distance" to 400, "lookahead_window" to 500,
         "min_timeblock_duration" to 300)
@@ -55,8 +59,9 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             return
         }
         val queuedAt = System.nanoTime()
-        // SQLite/import and note commits must never block the UI thread.
-        worker.execute {
+        // Read queries run on a dedicated pool so sync/import writes never stall calendar or state calls.
+        val executor = if (operation in READ_OPERATIONS) readExecutor else worker
+        executor.execute {
             val span = PerfLog.span("native.$operation")
                 .note("queue_ms", (System.nanoTime() - queuedAt) / 10_000L / 100.0)
             try {
@@ -75,6 +80,8 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                             span.stage("state").done()
                         }
                     }
+                    "calendar.blocks" -> invoke.resolveObject(calendarBlocks(payload))
+                    "calendar.blockLogs" -> invoke.resolveObject(calendarBlockLogs(payload))
                     "logs" -> invoke.resolveObject(logs(payload))
                     "usage" -> invoke.resolveObject(usage(payload))
                     "calendar.desktopProfile" -> {
@@ -341,6 +348,12 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         /** Operations that resolve from a callback; their native span covers only the dispatch. */
         val CALLBACK_OPERATIONS = setOf("calendar.permission", "permission", "sync.check", "sync.register",
             "sync.connectToken", "sync.approval", "sync.now", "sync.reupload", "timer.save", "timer.stop")
+        val READ_OPERATIONS = setOf("state", "calendar.blocks", "calendar.blockLogs", "logs", "usage",
+            "rules.get", "calendar.events", "calendar.sources", "notes.get", "skipped.list", "skipped.count",
+            "calendar.desktopProfile")
+        const val MAX_CALENDAR_LOGS = 50_000
+        /** Logs that started this long before a range are assumed to have ended before it. */
+        const val MAX_LOG_SPAN_MS = 7L * 24 * 60 * 60 * 1000
     }
 
     @PermissionCallback
@@ -392,13 +405,28 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         "version" to host.packageManager.getPackageInfo(context.packageName, 0).versionName,
         "firstLogMs" to firstLogMs)
 
+    private fun getCompiledRules(): Pair<CalendarBlockBuilder.CompiledRules, Boolean> {
+        val currentVersion = DatabaseHelper.rulesVersion.get()
+        cachedRules?.let { if (it.version == currentVersion) return it to true }
+        synchronized(rulesLock) {
+            val version = DatabaseHelper.rulesVersion.get()
+            cachedRules?.let { if (it.version == version) return it to true }
+            val compiled = CalendarBlockBuilder.CompiledRules.compile(
+                version = version,
+                categories = db.getCategories(),
+                regexes = db.getCategoryRegexes(),
+                appGroups = db.getAppGroups(),
+                skippedApps = db.getSkippedApps()
+            )
+            cachedRules = compiled
+            return compiled to false
+        }
+    }
+
     private fun rulesPayload(): Map<String, Any> {
-        val regexes = db.getCategoryRegexes()
-        val groups = db.getAppGroups()
-        val skipped = db.getSkippedApps()
-        val patterns = regexes.map { it.pattern } + groups.map { it.pattern } + skipped.map { it.pattern }
+        val (rules, _) = getCompiledRules()
         return mapOf(
-            "categories" to db.getCategories().map {
+            "categories" to rules.categories.map {
                 mapOf(
                     "id" to it.id,
                     "name" to it.name,
@@ -410,29 +438,27 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                     "parent_id" to it.parentId
                 )
             },
-            "regexes" to regexes.map {
+            "regexes" to rules.regexes.map {
                 mapOf(
                     "id" to it.id,
                     "category_id" to it.categoryId,
                     "pattern" to it.pattern
                 )
             },
-            "appGroups" to groups.map {
+            "appGroups" to rules.appGroups.map {
                 mapOf(
                     "id" to it.id,
                     "name" to it.name,
                     "pattern" to it.pattern
                 )
             },
-            "skippedApps" to skipped.map {
+            "skippedApps" to rules.skippedApps.map {
                 mapOf(
                     "id" to it.id,
                     "pattern" to it.pattern
                 )
             },
-            "unsupportedPatterns" to patterns.distinct().filter {
-                runCatching { AppRulesEngine.validatePattern(it) }.isFailure
-            }
+            "unsupportedPatterns" to rules.unsupportedPatterns
         )
     }
 
@@ -470,11 +496,336 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         runCatching { context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
     }
 
+    private fun groupingSettings() = CalendarBlockBuilder.GroupingSettings(
+        minLogDuration = prefs.getInt("min_log_duration", 1),
+        maxAttachDistance = prefs.getInt("max_attach_distance", 400),
+        lookaheadWindow = prefs.getInt("lookahead_window", 500),
+        minTimeblockDuration = prefs.getInt("min_timeblock_duration", 300)
+    )
+
+    private data class CalendarRawLogQueryResult(
+        val logs: List<CalendarBlockBuilder.RawCalendarLog>,
+        val localRows: Int,
+        val remoteRows: Int
+    )
+
+    private fun fetchCalendarRawLogs(
+        start: Long,
+        end: Long,
+        selection: RemoteLogSync.DeviceFilterSelection,
+        localUuid: String,
+        localName: String,
+        remoteNameByUuid: Map<String, String>,
+        recordStages: Boolean
+    ): CalendarRawLogQueryResult {
+        val earliestStart = start - MAX_LOG_SPAN_MS
+        val rawLogs = ArrayList<CalendarBlockBuilder.RawCalendarLog>(1024)
+        var localRows = 0
+        var remoteRows = 0
+        if (selection.includeLocal) {
+            db.readableDatabase.rawQuery(
+                """SELECT id, package_name, app_label, start_timestamp,
+                          COALESCE(end_timestamp, start_timestamp + duration * 1000), duration
+                   FROM logs
+                   WHERE start_timestamp < CAST(? AS INTEGER)
+                     AND start_timestamp >= CAST(? AS INTEGER)
+                     AND COALESCE(end_timestamp, start_timestamp + duration * 1000) > CAST(? AS INTEGER)""",
+                arrayOf(end.toString(), earliestStart.toString(), start.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    localRows++
+                    val pkg = cursor.getString(1)
+                    rawLogs.add(
+                        CalendarBlockBuilder.RawCalendarLog(
+                            id = cursor.getLong(0),
+                            packageName = pkg,
+                            appLabel = if (cursor.isNull(2)) null else cursor.getString(2),
+                            appName = appName(pkg),
+                            startTimestamp = cursor.getLong(3),
+                            endTimestamp = cursor.getLong(4),
+                            duration = cursor.getLong(5),
+                            deviceUuid = localUuid,
+                            deviceName = localName,
+                            isRemote = false
+                        )
+                    )
+                }
+            }
+            if (recordStages) PerfLog.stage("query_local")
+        }
+        if (selection.remoteUuids.isNotEmpty()) {
+            val placeholders = selection.remoteUuids.joinToString(",") { "?" }
+            val args = selection.remoteUuids.toTypedArray() + arrayOf(
+                end.toString(),
+                earliestStart.toString(),
+                start.toString()
+            )
+            db.readableDatabase.rawQuery(
+                """SELECT device_uuid, id, app, start_timestamp, end_timestamp, duration
+                   FROM remote_logs
+                   WHERE device_uuid IN ($placeholders)
+                     AND start_timestamp < CAST(? AS INTEGER)
+                     AND start_timestamp >= CAST(? AS INTEGER)
+                     AND end_timestamp > CAST(? AS INTEGER)""",
+                args
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    remoteRows++
+                    val devUuid = cursor.getString(0)
+                    val app = cursor.getString(2)
+                    rawLogs.add(
+                        CalendarBlockBuilder.RawCalendarLog(
+                            id = cursor.getLong(1),
+                            packageName = app,
+                            appLabel = app,
+                            appName = app,
+                            startTimestamp = cursor.getLong(3),
+                            endTimestamp = cursor.getLong(4),
+                            duration = cursor.getLong(5),
+                            deviceUuid = devUuid,
+                            deviceName = remoteNameByUuid[devUuid] ?: devUuid,
+                            isRemote = true
+                        )
+                    )
+                }
+            }
+            if (recordStages) PerfLog.stage("query_remote")
+        }
+        return CalendarRawLogQueryResult(rawLogs, localRows, remoteRows)
+    }
+
+    private fun calendarBlocks(payload: JSONObject): Map<String, Any?> {
+        val boundsArray = payload.optJSONArray("dayBounds")
+            ?: throw IllegalArgumentException("Missing dayBounds")
+        require(boundsArray.length() in 2..32) { "Invalid dayBounds length" }
+        val dayBounds = LongArray(boundsArray.length()) { index -> boundsArray.getLong(index) }
+        require(dayBounds[0] >= 0) { "Invalid dayBounds start" }
+        for (i in 1 until dayBounds.size) {
+            require(dayBounds[i] > dayBounds[i - 1]) { "dayBounds must be strictly increasing" }
+        }
+        val rangeStart = dayBounds[0]
+        val rangeEnd = dayBounds[dayBounds.size - 1]
+        val requestedDeviceUuid = if (payload.isNull("deviceUuid")) null else payload.optString("deviceUuid").takeIf { it.isNotBlank() }
+        val remoteDevices = db.getRemoteDevices()
+        val remoteNameByUuid = remoteDevices.associate { it.uuid to it.name }
+        val localFilterUuid = sync.localDeviceFilterUuid()
+        val localUuid = localFilterUuid ?: RemoteLogSync.LOCAL_DEVICE_KEY
+        val localName = sync.getLocalDeviceName()
+        val selection = RemoteLogSync.resolveDeviceFilter(
+            scope = "calendar",
+            requestedDeviceUuid = requestedDeviceUuid,
+            localUuid = localFilterUuid,
+            localInCal = sync.isLocalInCal(),
+            localInStats = sync.isLocalInStats(),
+            remoteDevices = remoteDevices
+        )
+        PerfLog.note("days", dayBounds.size - 1)
+        PerfLog.note("remote_devices", selection.remoteUuids.size)
+        PerfLog.note("local", selection.includeLocal)
+        PerfLog.stage("devices")
+
+        val (rules, rulesCached) = getCompiledRules()
+        PerfLog.note("desktop_rules", rules.hasDesktopRules)
+        PerfLog.note("rules_cached", rulesCached)
+        PerfLog.stage("rules")
+
+        if (!selection.includeLocal && selection.remoteUuids.isEmpty()) {
+            PerfLog.note("local_rows", 0)
+            PerfLog.note("remote_rows", 0)
+            PerfLog.note("blocks", 0)
+            return mapOf(
+                "blocks" to emptyList<Any>(),
+                "desktopRules" to rules.hasDesktopRules,
+                "unsupportedCount" to rules.unsupportedPatterns.size,
+                "logCount" to 0
+            )
+        }
+
+        val queried = fetchCalendarRawLogs(
+            start = rangeStart,
+            end = rangeEnd,
+            selection = selection,
+            localUuid = localUuid,
+            localName = localName,
+            remoteNameByUuid = remoteNameByUuid,
+            recordStages = true
+        )
+        val blocks = CalendarBlockBuilder.buildRangeBlocks(
+            logs = queried.logs,
+            dayBounds = dayBounds,
+            settings = groupingSettings(),
+            rules = rules
+        )
+        PerfLog.stage("build")
+        PerfLog.note("local_rows", queried.localRows)
+        PerfLog.note("remote_rows", queried.remoteRows)
+        PerfLog.note("blocks", blocks.size)
+
+        return mapOf(
+            "blocks" to blocks.map { b ->
+                mapOf(
+                    "id" to b.id,
+                    "dayStart" to b.dayStart,
+                    "dayEnd" to b.dayEnd,
+                    "packageName" to b.packageName,
+                    "title" to b.title,
+                    "color" to b.color,
+                    "start" to b.start,
+                    "end" to b.end,
+                    "activeSeconds" to b.activeSeconds,
+                    "deviceUuid" to b.deviceUuid,
+                    "deviceName" to b.deviceName
+                )
+            },
+            "desktopRules" to rules.hasDesktopRules,
+            "unsupportedCount" to rules.unsupportedPatterns.size,
+            "logCount" to queried.logs.size
+        )
+    }
+
+    private fun calendarBlockLogs(payload: JSONObject): Map<String, Any?> {
+        val dayStart = payload.getLong("dayStart")
+        val dayEnd = payload.getLong("dayEnd")
+        val blockId = payload.getString("blockId")
+        require(dayStart >= 0 && dayEnd > dayStart) { "Invalid day range" }
+        val requestedDeviceUuid = if (payload.isNull("deviceUuid")) null else payload.optString("deviceUuid").takeIf { it.isNotBlank() }
+        val remoteDevices = db.getRemoteDevices()
+        val remoteNameByUuid = remoteDevices.associate { it.uuid to it.name }
+        val localFilterUuid = sync.localDeviceFilterUuid()
+        val localUuid = localFilterUuid ?: RemoteLogSync.LOCAL_DEVICE_KEY
+        val localName = sync.getLocalDeviceName()
+        val selection = RemoteLogSync.resolveDeviceFilter(
+            scope = "calendar",
+            requestedDeviceUuid = requestedDeviceUuid,
+            localUuid = localFilterUuid,
+            localInCal = sync.isLocalInCal(),
+            localInStats = sync.isLocalInStats(),
+            remoteDevices = remoteDevices
+        )
+        if (!selection.includeLocal && selection.remoteUuids.isEmpty()) {
+            return mapOf("logs" to emptyList<Any>(), "groupNames" to emptyMap<String, String>())
+        }
+        val queried = fetchCalendarRawLogs(
+            start = dayStart,
+            end = dayEnd,
+            selection = selection,
+            localUuid = localUuid,
+            localName = localName,
+            remoteNameByUuid = remoteNameByUuid,
+            recordStages = false
+        )
+        val (rules, _) = getCompiledRules()
+        val dayBlocks = CalendarBlockBuilder.buildDayBlocks(
+            logs = queried.logs,
+            dayStart = dayStart,
+            dayEnd = dayEnd,
+            settings = groupingSettings(),
+            rules = rules,
+            collectLogs = true
+        )
+        val block = dayBlocks.firstOrNull { it.id == blockId }
+            ?: return mapOf("logs" to emptyList<Any>(), "groupNames" to emptyMap<String, String>())
+
+        val localIds = block.logs.asSequence().filter { !it.raw.isRemote }.map { it.raw.id }.distinct().toList()
+        val localRowsById = HashMap<Long, Map<String, Any?>>(localIds.size)
+        for (chunk in localIds.chunked(500)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            val args = chunk.map { it.toString() }.toTypedArray()
+            db.readableDatabase.rawQuery(
+                """SELECT id, package_name, app_label, activity_class, start_timestamp, end_timestamp, duration, category,
+                          last_time_used, total_time_in_foreground_ms, last_time_visible, total_time_visible_ms,
+                          last_time_fgs_used, total_time_fgs_used_ms, is_system_app, version_name, version_code,
+                          install_time, update_time, task_root_package, task_root_class, instance_id,
+                          start_event_type, end_event_type
+                   FROM logs
+                   WHERE id IN ($placeholders)""",
+                args
+            ).use { cursor ->
+                val columns = cursor.columnNames
+                while (cursor.moveToNext()) {
+                    val row = HashMap<String, Any?>(columns.size + 4)
+                    columns.forEachIndexed { index, name ->
+                        row[name] = when (cursor.getType(index)) {
+                            android.database.Cursor.FIELD_TYPE_NULL -> null
+                            android.database.Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(index)
+                            else -> cursor.getString(index)
+                        }
+                    }
+                    row["is_remote"] = false
+                    row["app_name"] = appName(row["package_name"].toString())
+                    row["device_uuid"] = localUuid
+                    row["device_name"] = localName
+                    localRowsById[(row["id"] as Long)] = row
+                }
+            }
+        }
+
+        val hydratedLogs = ArrayList<Map<String, Any?>>(block.logs.size)
+        val groupNames = HashMap<String, String>()
+        for (clipped in block.logs) {
+            val raw = clipped.raw
+            if (rules.hasDesktopRules) {
+                val label = raw.appLabel?.takeIf { it.isNotEmpty() } ?: raw.appName
+                if (label !in groupNames) {
+                    groupNames[label] = rules.resolveAppGroup(label)
+                }
+            }
+            if (!raw.isRemote) {
+                val base = localRowsById[raw.id]
+                if (base != null) {
+                    val copy = HashMap(base)
+                    copy["start_timestamp"] = clipped.startTimestamp
+                    copy["end_timestamp"] = clipped.endTimestamp
+                    copy["duration"] = clipped.duration
+                    hydratedLogs.add(copy)
+                    continue
+                }
+            }
+            hydratedLogs.add(
+                mapOf(
+                    "id" to raw.id,
+                    "package_name" to raw.packageName,
+                    "app_label" to raw.appLabel,
+                    "activity_class" to null,
+                    "start_timestamp" to clipped.startTimestamp,
+                    "end_timestamp" to clipped.endTimestamp,
+                    "duration" to clipped.duration,
+                    "category" to null,
+                    "last_time_used" to null,
+                    "total_time_in_foreground_ms" to null,
+                    "last_time_visible" to null,
+                    "total_time_visible_ms" to null,
+                    "last_time_fgs_used" to null,
+                    "total_time_fgs_used_ms" to null,
+                    "is_system_app" to null,
+                    "version_name" to null,
+                    "version_code" to null,
+                    "install_time" to null,
+                    "update_time" to null,
+                    "task_root_package" to null,
+                    "task_root_class" to null,
+                    "instance_id" to null,
+                    "start_event_type" to if (raw.isRemote) "REMOTE_SYNC" else null,
+                    "end_event_type" to null,
+                    "device_uuid" to raw.deviceUuid,
+                    "is_remote" to raw.isRemote,
+                    "app_name" to raw.appName,
+                    "device_name" to raw.deviceName
+                )
+            )
+        }
+        PerfLog.note("logs", hydratedLogs.size)
+        return mapOf("logs" to hydratedLogs, "groupNames" to groupNames)
+    }
+
     private fun logs(payload: JSONObject): List<Map<String, Any?>> {
         val (start, end) = range(payload)
-        val limit = payload.optInt("limit", 100).coerceIn(1, 500)
-        val offset = payload.optInt("offset", 0).coerceAtLeast(0)
         val scope = payload.optString("scope", "logs")
+        // The calendar renders a whole range at once; paging it re-ran the full query once per 500 rows.
+        val limit = payload.optInt("limit", 100).coerceIn(1, if (scope == "calendar") MAX_CALENDAR_LOGS else 500)
+        val offset = payload.optInt("offset", 0).coerceAtLeast(0)
+        // A lower bound on start_timestamp lets the time indexes skip all earlier history.
+        val earliestStart = start - MAX_LOG_SPAN_MS
         val requestedDeviceUuid = if (payload.isNull("deviceUuid")) null else payload.optString("deviceUuid").takeIf { it.isNotBlank() }
         val remoteDevices = db.getRemoteDevices()
         val remoteNameByUuid = remoteDevices.associate { it.uuid to it.name }
@@ -507,9 +858,11 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                           NULL AS device_uuid, 0 AS is_remote
                    FROM logs
                    WHERE start_timestamp < CAST(? AS INTEGER)
+                     AND start_timestamp >= CAST(? AS INTEGER)
                      AND COALESCE(end_timestamp, start_timestamp + duration * 1000) > CAST(? AS INTEGER)"""
             )
             args.add(end.toString())
+            args.add(earliestStart.toString())
             args.add(start.toString())
         }
         if (selection.remoteUuids.isNotEmpty()) {
@@ -524,10 +877,12 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
                    FROM remote_logs
                    WHERE device_uuid IN ($placeholders)
                      AND start_timestamp < CAST(? AS INTEGER)
+                     AND start_timestamp >= CAST(? AS INTEGER)
                      AND end_timestamp > CAST(? AS INTEGER)"""
             )
             args.addAll(selection.remoteUuids)
             args.add(end.toString())
+            args.add(earliestStart.toString())
             args.add(start.toString())
         }
         args.add(limit.toString())
@@ -539,10 +894,11 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)"""
         db.readableDatabase.rawQuery(sql, args.toTypedArray()).use { cursor ->
             var first = true
+            val columns = cursor.columnNames
             while (cursor.moveToNext()) {
                 if (first) { PerfLog.stage("query_first_row"); first = false }
-                val row = mutableMapOf<String, Any?>()
-                cursor.columnNames.forEachIndexed { index, name ->
+                val row = HashMap<String, Any?>(columns.size + 4)
+                columns.forEachIndexed { index, name ->
                     row[name] = when (cursor.getType(index)) {
                         android.database.Cursor.FIELD_TYPE_NULL -> null
                         android.database.Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(index)
@@ -585,6 +941,9 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         val localPackagesByLabel = mutableMapOf<String, MutableSet<String>>()
         val days = linkedMapOf<String, Long>()
         var total = 0L
+        val dayStartHour = prefs.getInt("day_start_hour", 6)
+        val cal = java.util.Calendar.getInstance()
+        val dayFormat = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
 
         fun accumulateUsage(pkg: String, display: String, group: String?, rawStart: Long, rawEnd: Long, rawDuration: Long, isRemote: Boolean) {
             val from = maxOf(start, rawStart)
@@ -606,22 +965,23 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             var current = from
             var remaining = seconds
             while (current < to && remaining > 0L) {
-                val day = java.util.Calendar.getInstance().apply {
-                    timeInMillis = current; set(java.util.Calendar.HOUR_OF_DAY, prefs.getInt("day_start_hour", 6))
-                    set(java.util.Calendar.MINUTE, 0); set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
-                    if (timeInMillis > current) add(java.util.Calendar.DAY_OF_YEAR, -1)
-                }
-                val keyDay = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(day.time)
-                day.add(java.util.Calendar.DAY_OF_YEAR, 1)
-                val boundary = minOf(to, day.timeInMillis)
+                cal.timeInMillis = current
+                cal.set(java.util.Calendar.HOUR_OF_DAY, dayStartHour)
+                cal.set(java.util.Calendar.MINUTE, 0)
+                cal.set(java.util.Calendar.SECOND, 0)
+                cal.set(java.util.Calendar.MILLISECOND, 0)
+                if (cal.timeInMillis > current) cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+                val keyDay = dayFormat.format(cal.time)
+                cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+                val boundary = minOf(to, cal.timeInMillis)
                 val part = minOf(remaining, maxOf(0L, (boundary - current) / 1000L))
                 days[keyDay] = (days[keyDay] ?: 0L) + part
                 remaining -= part; current = boundary
             }
         }
 
-        val skippedPatterns = db.getSkippedApps().map { it.pattern }
-        val appGroups = db.getAppGroups().asReversed().map { AppRulesEngine.SyncedAppGroup(it.name, it.pattern) }
+        val (rules, _) = getCompiledRules()
+        val earliestStart = start - MAX_LOG_SPAN_MS
         PerfLog.note("scope", scope); PerfLog.note("browser_only", browserOnly)
         PerfLog.note("range_hours", (end - start) / 3_600_000.0); PerfLog.note("remote_devices", selection.remoteUuids.size)
         PerfLog.stage("setup")
@@ -632,16 +992,17 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
             // Iterate the range without sending the full log history across the bridge.
             db.readableDatabase.rawQuery("""SELECT package_name, app_label, start_timestamp,
                 COALESCE(end_timestamp, start_timestamp + duration * 1000), duration FROM logs
-                WHERE start_timestamp < CAST(? AS INTEGER) AND COALESCE(end_timestamp, start_timestamp + duration * 1000) > CAST(? AS INTEGER)""",
-                arrayOf(end.toString(), start.toString())).use { cursor ->
+                WHERE start_timestamp < CAST(? AS INTEGER) AND start_timestamp >= CAST(? AS INTEGER)
+                  AND COALESCE(end_timestamp, start_timestamp + duration * 1000) > CAST(? AS INTEGER)""",
+                arrayOf(end.toString(), earliestStart.toString(), start.toString())).use { cursor ->
                 while (cursor.moveToNext()) {
                     localRows++
                     val pkg = cursor.getString(0)
                     val rawAppLabel = cursor.getString(1)
-                    if (skippedPatterns.any { AppRulesEngine.matchesSkipped(it, pkg, rawAppLabel ?: appName(pkg)) }) continue
+                    if (rules.isSkippedForUsage(pkg, rawAppLabel ?: appName(pkg))) continue
                     if (browserOnly && !BrowserTitleCache.isBrowserPackage(pkg)) continue
                     val rawDisplay = if (browserOnly) rawAppLabel ?: appName(pkg) else appName(pkg)
-                    val group = AppRulesEngine.matchingAppGroup(rawDisplay, appGroups)
+                    val group = rules.matchingAppGroup(rawDisplay)
                     accumulateUsage(pkg, rawDisplay, group, cursor.getLong(2), cursor.getLong(3), cursor.getLong(4), isRemote = false)
                 }
             }
@@ -649,17 +1010,18 @@ class TrackerPlugin(private val host: Activity) : Plugin(host) {
         }
         if (selection.remoteUuids.isNotEmpty()) {
             val placeholders = selection.remoteUuids.joinToString(",") { "?" }
-            val args = selection.remoteUuids.toTypedArray() + arrayOf(end.toString(), start.toString())
+            val args = selection.remoteUuids.toTypedArray() + arrayOf(end.toString(), earliestStart.toString(), start.toString())
             db.readableDatabase.rawQuery("""SELECT app, start_timestamp, end_timestamp, duration FROM remote_logs
                 WHERE device_uuid IN ($placeholders)
-                  AND start_timestamp < CAST(? AS INTEGER) AND end_timestamp > CAST(? AS INTEGER)""",
+                  AND start_timestamp < CAST(? AS INTEGER) AND start_timestamp >= CAST(? AS INTEGER)
+                  AND end_timestamp > CAST(? AS INTEGER)""",
                 args).use { cursor ->
                 while (cursor.moveToNext()) {
                     remoteRows++
                     val rawApp = cursor.getString(0)
-                    if (skippedPatterns.any { AppRulesEngine.matchesSkipped(it, rawApp, rawApp) }) continue
+                    if (rules.isSkippedForUsage(rawApp, rawApp, isRemote = true)) continue
                     if (browserOnly && !RemoteLogSync.isBrowserAppName(rawApp)) continue
-                    val group = AppRulesEngine.matchingAppGroup(rawApp, appGroups)
+                    val group = rules.matchingAppGroup(rawApp)
                     accumulateUsage(rawApp, rawApp, group, cursor.getLong(1), cursor.getLong(2), cursor.getLong(3), isRemote = true)
                 }
             }
