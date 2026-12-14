@@ -1298,8 +1298,10 @@ class SyncManager(private val context: Context) {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(60, TimeUnit.SECONDS)
-                .writeTimeout(60, TimeUnit.SECONDS)
+                // The server's disk can stall for about two minutes; waiting
+                // it out beats failing and resending the whole sync.
+                .readTimeout(180, TimeUnit.SECONDS)
+                .writeTimeout(180, TimeUnit.SECONDS)
                 .build()
         }
     }
