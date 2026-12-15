@@ -23,7 +23,19 @@ class SyncManager(private val context: Context) {
     }
     private val gson = Gson()
 
-    init { runCatching { PerfLog.init(context) } }
+    init {
+        runCatching { PerfLog.init(context) }
+        clearUnregisteredServerAddress()
+    }
+
+    /** Older versions saved a server address on install. Once, forget an address this device never
+     *  registered with, so the user has to enter their own. */
+    private fun clearUnregisteredServerAddress() = synchronized(connectionLock) {
+        if (prefs.getBoolean(PREF_UNREGISTERED_SERVER_CLEARED, false)) return@synchronized
+        val edit = prefs.edit()
+        if (!isRegistered()) edit.remove(PREF_SERVER_IP).remove(PREF_SERVER_ID)
+        edit.putBoolean(PREF_UNREGISTERED_SERVER_CLEARED, true).apply()
+    }
 
     fun isReadOnly(): Boolean = isReadOnly(context)
 
@@ -1275,6 +1287,7 @@ class SyncManager(private val context: Context) {
         const val EXPECTED_CHECK_RESPONSE = "Time Tracker Backend v1"
         private const val PREF_SERVER_IP = "server_ip"
         private const val PREF_SERVER_ID = "sync_server_id"
+        private const val PREF_UNREGISTERED_SERVER_CLEARED = "unregistered_server_cleared_v1"
         private const val PREF_DEVICE_ROLES = "sync_device_roles"
         private const val PREF_SYNC_READ_ONLY = "sync_read_only"
         private val connectionLock = Any()
