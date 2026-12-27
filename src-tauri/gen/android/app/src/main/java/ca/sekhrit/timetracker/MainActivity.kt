@@ -4,7 +4,6 @@ import android.os.Bundle
 import android.os.Build
 import android.Manifest
 import android.content.pm.PackageManager
-import android.content.Intent
 import android.graphics.Color
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -28,7 +27,7 @@ class MainActivity : TauriActivity() {
   }
   override fun onResume() {
     super.onResume()
-    if (UsageLogImporter.hasUsageAccess(this)) startForegroundService(Intent(this, UsageTrackerService::class.java))
+    if (UsageLogImporter.hasUsageAccess(this)) UsageTrackerService.start(this, appVisible = true)
     ManualTimerSync.connect(applicationContext)
   }
   override fun onPause() {

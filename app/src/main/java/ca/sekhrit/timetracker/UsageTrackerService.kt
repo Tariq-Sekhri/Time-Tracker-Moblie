@@ -54,8 +54,12 @@ class UsageTrackerService : Service() {
         if (!tracking) {
             // The app starts this service while its own activity is foregrounded.  Do not
             // guess from UsageStats here: emulators can report Pixel Launcher late.
-            foregroundEntry = metadata.fromPackage(packageName)
-            begin(foregroundEntry!!, System.currentTimeMillis())
+            // After an update, reboot or system restart the app is not on screen, so wait
+            // for the next app switch; UsageLogImporter fills in the time before it.
+            if (intent?.getBooleanExtra(EXTRA_APP_VISIBLE, false) == true) {
+                foregroundEntry = metadata.fromPackage(packageName)
+                begin(foregroundEntry!!, System.currentTimeMillis())
+            }
             lastEventMs = System.currentTimeMillis()
             tracking = true
             handler.post(ticker)
@@ -135,5 +139,16 @@ class UsageTrackerService : Service() {
         .setOnlyAlertOnce(true)
         .build()
 
-    companion object { private const val CHANNEL = "usage_tracker"; private const val NOTIFICATION_ID = 101 }
+    companion object {
+        private const val CHANNEL = "usage_tracker"
+        private const val NOTIFICATION_ID = 101
+        private const val EXTRA_APP_VISIBLE = "app_visible"
+
+        /** [appVisible] is true only when one of this app's own screens is in front. */
+        fun start(context: Context, appVisible: Boolean) {
+            context.startForegroundService(
+                Intent(context, UsageTrackerService::class.java).putExtra(EXTRA_APP_VISIBLE, appVisible)
+            )
+        }
+    }
 }

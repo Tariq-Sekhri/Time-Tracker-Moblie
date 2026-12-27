@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Keep tracking after app updates and phone restarts without opening the app.
+
 ## [0.5.4] - 2026-11-15
 
 - Sync with your server every minute while tracking is running.

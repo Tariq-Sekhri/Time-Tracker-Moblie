@@ -581,10 +581,7 @@ class LegacyMainActivity : AppCompatActivity() {
                 show()
             }
     }
-    private fun startLiveTracking() {
-        val intent = Intent(this, UsageTrackerService::class.java)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
-    }
+    private fun startLiveTracking() = UsageTrackerService.start(this, appVisible = true)
     private fun timestamp(ms:Long)=SimpleDateFormat("hh:mm:ss a MMM d, yyyy",Locale.getDefault()).format(Date(ms))
     private fun minAppDuration()=getSharedPreferences("TimeTrackerPrefs",MODE_PRIVATE).getInt("min_app_duration",0).coerceAtLeast(0).toLong()
     private fun timeSince(start:Long):String {
